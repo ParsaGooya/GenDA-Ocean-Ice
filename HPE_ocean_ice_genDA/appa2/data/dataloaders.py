@@ -1,9 +1,10 @@
 r"""Data loaders."""
 
+import torch
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 from typing import Any, Optional
-
+from einops import rearrange
 
 def get_dataloader(
     dataset: Dataset,
@@ -55,3 +56,41 @@ def get_dataloader(
     )
 
     return dataloader
+
+
+
+def prepare_batch(batch: tuple[torch.Tensor, ...], 
+                  device: torch.device | str, 
+                  rearange_protocol: str, 
+                  polar_mask: torch.Tensor | None = None,
+                  return_target: bool = True):
+    from appa2.nn.gae import GAErequest
+    
+    if len(batch) == 3:
+        state, context, timestamp = batch
+        forcing = None
+    elif len(batch) == 4:
+        state, context, timestamp, forcing = batch
+    else:
+        raise ValueError(f"Expected 3 or 4 batch tensors, got {len(batch)}")
+
+    target = rearrange(state.to(device, non_blocking=True), rearange_protocol)
+    context = rearrange(context.to(device, non_blocking=True), rearange_protocol)
+    timestamp = rearrange(
+        timestamp.to(device, non_blocking=True), "B T D -> (B T) D"
+    )
+
+    valid = torch.isfinite(target)
+    loss_mask = valid & polar_mask[None, :, None] if polar_mask is not None else valid
+    state = torch.where(valid, target, 0.0)
+    context = torch.where(torch.isfinite(context), context, 0.0)
+
+    if forcing is not None:
+        forcing = rearrange(forcing.to(device, non_blocking=True), rearange_protocol)
+        forcing = torch.where(torch.isfinite(forcing), forcing, 0.0)
+
+    input = GAErequest(state, timestamp, context, forcing)
+
+    if return_target:
+        return input, target, loss_mask
+    return input
