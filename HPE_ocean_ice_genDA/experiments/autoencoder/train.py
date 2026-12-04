@@ -288,6 +288,7 @@ def train(
             state_variables=STATE_VARIABLES,
             open_covered_sic_weight_ratio=ice_weight_ratio,
             stats_path=data_configs.path_stat_state,
+            criterion=cfg.loss.error,
             ice_presence_threshold=cfg.loss.get("ice_presence_threshold", 0.0),
             ice_presence_weight=cfg.loss.get("ice_presence_weight", 1.0),
             depths=data_configs.depth_levels,
