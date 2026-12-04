@@ -197,6 +197,55 @@ def plot_image_grid(
     return f
 
 
+class HorizontalGradientMagnitude:
+    """Compute snapshot gradient magnitudes in field units per grid cell.
+
+    Coordinates are flattened (latitude, longitude) pairs in latitude-major
+    order, as returned by create_original_grid without a polar cap filter.
+    """
+
+    def __init__(self, grid: str, coords: Tensor):
+        self.grid = grid
+        if grid in ("glorys", "glorys_25"):
+            
+            longitudes = coords[coords[:, 0] == coords[0, 0], 1].double()
+            self.shape = (coords.shape[0] // longitudes.numel(), longitudes.numel())
+            self.periodic_longitude = False
+            if longitudes.numel() >= 3:
+                spacing = (longitudes[-1] - longitudes[0]).abs() / (longitudes.numel() - 1)
+                self.periodic_longitude = abs(spacing.item() * longitudes.numel() - 360) < 1e-3
+        else:
+            raise NotImplementedError(f"Snapshot gradients are not implemented for {grid!r}.")
+            
+    def __call__(self, panels: Tensor) -> Tensor:
+
+        if self.grid in ("glorys", "glorys_25"):
+            return self._regular_grid_gradient(panels)
+        else:
+            raise NotImplementedError(f"Snapshot gradients are not implemented for {self.grid!r}.")
+    
+    def _regular_grid_gradient(self, panels: Tensor) -> Tensor:
+        """Return gradients shaped (dates, 2, lat, lon) on shared valid stencils."""
+        if panels.ndim != 4 or panels.shape[-2:] != self.shape:
+            raise ValueError(f"Expected panels with shape (dates, N, {self.shape[0]}, {self.shape[1]}).")
+
+        # Mask both fields before differencing so every stencil uses shared support.
+        valid = torch.isfinite(panels).all(dim=1, keepdim=True)
+        fields = panels.masked_fill(~valid, torch.nan)
+        interior = fields[..., 1:-1, :]
+        eastward = (interior.roll(-1, dims=-1) - interior.roll(1, dims=-1)) / 2
+        northward = (fields[..., 2:, :] - fields[..., :-2, :]) / 2
+
+        magnitude = torch.full_like(panels, torch.nan)
+        magnitude[..., 1:-1, :] = torch.hypot(eastward, northward).masked_fill(
+            ~valid[..., 1:-1, :], torch.nan
+        )
+        if not self.periodic_longitude:
+            magnitude[..., 0] = torch.nan
+            magnitude[..., -1] = torch.nan
+        return magnitude
+
+
 def vorticity(u: Tensor, v: Tensor) -> Tensor:
     """A function that computes the vorticity of given velocity fields.
 
