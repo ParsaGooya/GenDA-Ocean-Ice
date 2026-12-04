@@ -8,9 +8,20 @@ import itertools
 import os
 import re
 import wandb
-
+import matplotlib.pyplot as plt
+import os
+import time
+from einops import rearrange
+from math import ceil
+from tqdm import trange
+from typing import Sequence
 from functools import partial
 from omegaconf import DictConfig, OmegaConf, open_dict
+
+import torch
+import torch.distributed as dist
+from torch.amp.grad_scaler import GradScaler
+from torch.nn.parallel import DistributedDataParallel
 
 import appa2
 
@@ -24,16 +35,57 @@ from appa2.data.const import (
     OCEAN_VARIABLES,
 )
 
-from appa2.data.dataloaders import get_dataloader
+from appa2.data.dataloaders import get_dataloader, prepare_batch
 from appa2.data.transforms import StandardizeTransform
 from appa2.diagnostics.plots import plot_image_grid
 from appa2.losses import AELoss, dynamic_ice_loss_config, get_weights, get_area_weights
 from appa2.optim import get_optimizer, safe_gd_step
-from appa2.nn.gae import GAErequest
+
 from appa2.save import safe_load, safe_save, select_ae_architecture
 from appa2.data.data_config import get_dataset_specs
 cloudpickle.register_pickle_by_value(appa2)
 
+
+def log_snapshots_plots(
+    logs: dict,
+    snapshots: torch.Tensor, 
+    dates: Sequence[str], 
+    snapshot_variables: list[str],
+    snapshot_grad_variables: list[str],  
+    origin: str | None = "lower"
+):
+    """
+    snapshots is the tensor of shape (n_snapshors, variables, 2, lat, lon)
+    gathering snapshots across ranks for the requested variables for the
+    two sources being truth [0] and prediction [1].
+
+    dates must be a a sequence of the same length as snapshots.
+    """
+    for type, variables in zip(('', '_grad'), (snapshot_variables, snapshot_grad_variables)):
+        for index, variable in enumerate(variables):
+            
+            if type == '_grad':
+                panels = grad(snapshots[:, index])
+            else:
+                panels = snapshots[:, index]
+            
+            truth = panels[:, 0]
+            finite_truth = truth[torch.isfinite(truth)]
+            vmin = finite_truth.min().item() if finite_truth.numel() else None
+            vmax = finite_truth.max().item() if finite_truth.numel() else None
+
+            fig = plot_image_grid(
+                rearrange(panels, "B P ... -> (P B) ..."),
+                shape=(2, len(dates)),
+                vmin=vmin,
+                vmax=vmax,
+                x_titles=dates,
+                fontsize=24,
+                tex_font=False,
+                origin= origin,
+            )
+            logs[f"valid/snapshots_{variable + type}"] = wandb.Image(fig)
+            plt.close(fig)
 
 def train(
     runid: str,
@@ -49,17 +101,6 @@ def train(
         fork_lap: If starting from a checkpoint, the lap to fork from.
         lap: The current lap number.
     """
-    import matplotlib.pyplot as plt
-    import os
-    import time
-    import torch
-    import torch.distributed as dist
-
-    from einops import rearrange
-    from math import ceil
-    from torch.amp.grad_scaler import GradScaler
-    from torch.nn.parallel import DistributedDataParallel
-    from tqdm import trange
 
     # DDP
     dist.init_process_group(backend="nccl")
@@ -85,9 +126,16 @@ def train(
     snapshot_variables = cfg.valid.get("snapshot_variables", ["zos"])
     if not snapshot_variables or isinstance(snapshot_variables, str):
         raise ValueError("valid.snapshot_variables must be a nonempty list of surface variables.")
+    snapshot_grad_vars = [name.removesuffix("_grad") for name in snapshot_variables if name.endswith("_grad")]
+    snapshot_variables = [name for name in snapshot_variables if not name.endswith("_grad")]
     unknown = [name for name in snapshot_variables if name not in SURFACE_VARIABLES]
+    unknown_grads = [name for name in snapshot_grad_vars if name not in SURFACE_VARIABLES]
     if unknown:
         raise ValueError(f"Unknown snapshot variables {unknown}. Choose from {SURFACE_VARIABLES}.")
+    if unknown_grads:
+        raise ValueError(f"Unknown snapshot gradient variables {unknown_grads}. "
+                         f"Choose from {list(var + "_grad" for var in SURFACE_VARIABLES)}.")
+  
     snapshot_indices = [SURFACE_VARIABLES.index(name) for name in snapshot_variables]
     lnum_samples = [
         None,
@@ -329,34 +377,7 @@ def train(
     train_iter = cycle(train_loader)
 
     dist.barrier()
-
-    def prepare_batch(batch: tuple[torch.Tensor, ...]):
-        if len(batch) == 3:
-            state, context, timestamp = batch
-            forcing = None
-        elif len(batch) == 4:
-            state, context, timestamp, forcing = batch
-        else:
-            raise ValueError(f"Expected 3 or 4 batch tensors, got {len(batch)}")
-
-        protocol = data_configs.rearange_protocol
-        target = rearrange(state.to(device, non_blocking=True), protocol)
-        context = rearrange(context.to(device, non_blocking=True), protocol)
-        timestamp = rearrange(
-            timestamp.to(device, non_blocking=True), "B T D -> (B T) D"
-        )
-
-        valid = torch.isfinite(target)
-        loss_mask = valid & ae.module.polar_mask[None, :, None]
-        state = torch.where(valid, target, 0.0)
-        context = torch.where(torch.isfinite(context), context, 0.0)
-
-        if forcing is not None:
-            forcing = rearrange(forcing.to(device, non_blocking=True), protocol)
-            forcing = torch.where(torch.isfinite(forcing), forcing, 0.0)
-
-        return GAErequest(state, timestamp, context, forcing), target, loss_mask
-
+    
     for step in update_steps:
         start = time.time()
 
@@ -370,8 +391,13 @@ def train(
 
         for acc_step in range(grad_acc_steps):
             batch = next(train_iter)
-            input, target, loss_mask = prepare_batch(batch)
-
+            input, target, loss_mask = prepare_batch(
+                batch=batch, 
+                device=device, 
+                rearange_protocol=data_configs.rearange_protocol,
+                polar_mask=ae.module.polar_mask
+            )
+                
             # Forward
             with torch.autocast(device_type="cuda", dtype=precision):
                 if acc_step + 1 == grad_acc_steps:
@@ -454,7 +480,12 @@ def train(
                 surf_errors = []
                 depth_errors = []
                 for batch in valid_quant_loader:
-                    input, target, loss_mask = prepare_batch(batch)
+                    input, target, loss_mask = prepare_batch(
+                        batch=batch, 
+                        device=device, 
+                        rearange_protocol=data_configs.rearange_protocol,
+                        polar_mask=ae.module.polar_mask
+                    )
 
                     with torch.autocast(
                         device_type="cuda",
@@ -485,7 +516,12 @@ def train(
                 for batch in valid_quali_loader:
                     batch_size, trajectory_size = batch[0].shape[:2]
                     longitude_size = batch[0].shape[-1]
-                    input, target, loss_mask = prepare_batch(batch)
+                    input, target, loss_mask = prepare_batch(
+                        batch=batch, 
+                        device=device, 
+                        rearange_protocol=data_configs.rearange_protocol,
+                        polar_mask=ae.module.polar_mask
+                    )
 
                     with torch.autocast(device_type="cuda", dtype=precision):
                         x = ae(input).state
@@ -559,6 +595,8 @@ def train(
                     dates, snapshots = zip(*pairs)
                     dates = dates[:n_snapshots]
                     snapshots = torch.stack(snapshots[:n_snapshots])
+                    origin = "lower" if data_configs.grid in ("glorys", "glorys_25") else None
+
                     for index, variable in enumerate(snapshot_variables):
                         panels = snapshots[:, index]
                         truth = panels[:, 0]
