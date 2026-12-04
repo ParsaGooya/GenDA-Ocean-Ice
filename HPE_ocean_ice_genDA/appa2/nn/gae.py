@@ -51,26 +51,32 @@ class GAEoutput:
     Arguments:
         state: Reconstructed state tensor containing variables of interest, with shape :math:`(B, N, Z)`.
         latent: Latent encoding :math:`(B, M_latent, Z_latent)`.
+        forcing_latent: Post-attention forcing on the coarsest mesh, when configured.
         ice_presence_logits: Raw score per grid cell, with shape (B, N). Used directly for binary cross-entropy
             with logits, or apply .sigmoid() to get ice-presence probabilities.
             Values outside the polar mask are zero placeholders.
         forcing_features: List of forcing encoding tensors on icosphere grids: with shape :math:`(B, M_i, Z_i)` at each level.
 
     """
-    state: Tensor
     latent: Tensor
+    state: Optional[Tensor] = None
+    forcing_latent: Optional[Tensor] = None
     ice_presence_logits: Optional[Tensor] = None
     forcing_features: Optional[list[Tensor]] = None
 
 
 class ForcingEncoder(nn.Module):
-    """Hierarchical forcing encoder, returning finest-to-coarsest features.
+    """Encode native-grid forcing into mesh features and a coarse latent.
 
-    Attention queries use nearest features from the preceding grid plus
-    positional embeddings. Calendar embeddings are added before
-    initial pooling and after each pooling, before mesh self-attention.
+    Calendar embeddings are added on the native grid before initial pooling
+    and on each mesh after pooling. Each mesh's features are saved at that
+    point, before self-attention, in finest-to-coarsest order. The processed
+    features feed the next pooling stage, and the final self-attention output
+    is returned as the forcing latent.
+
     Calendar features are sampled from the native forcing grid at each level.
-    Ocean geographic context is handled exclusively by GraphAE.
+    With attention pooling, queries combine positional embeddings with the
+    nearest features from the preceding grid.
     """
 
     def __init__(self, grid, mask, meshes, full_mesh_sizes, in_channels,
@@ -131,11 +137,17 @@ class ForcingEncoder(nn.Module):
             ]))
             source, source_width = vertices, width
 
-    def forward(self, forcing: Tensor, t: Tensor) -> list[Tensor]:
+    def forward(self, forcing: Tensor, t: Tensor) -> tuple[list[Tensor], Tensor]:
         """Encode forcing with calendar conditioning, independent of ocean context.
 
         forcing: (B, native_forcing_nodes, in_channels), before filtering.
         t: (B, 4), using the same date convention as GraphAE.
+
+        Returns:
+            A pair of per-level forcing features and the forcing latent.
+            Each saved feature has shape (B, mesh_nodes, hidden_channels)
+            for its level and is captured before self-attention. The latent
+            has the coarsest level's shape and is captured after self-attention.
         """
         if forcing.ndim != 3 or forcing.shape[1:] != (self.mask.numel(), self.in_channels):
             raise ValueError(
@@ -147,13 +159,13 @@ class ForcingEncoder(nn.Module):
         context = torch.cat([year, local_hour], dim=-1)
         sampled = torch.split(context[:, self.calendar_indices, :], self.calendar_sizes, dim=1)
         x = forcing[:, self.mask, :] + self.calendar_embeddings[0](sampled[0])
-        outputs = []
+        forcing_features = []
         for level, (pool, processor) in enumerate(zip(self.pools, self.processors)):
             x = pool(x)
             x = x + self.calendar_embeddings[level + 1](sampled[level + 1])
+            forcing_features.append(x)
             x = processor(x)
-            outputs.append(x)
-        return outputs
+        return forcing_features, x
 
 
 class GraphAE(nn.Module):
@@ -372,6 +384,7 @@ class GraphAE(nn.Module):
                 identity_init=identity_init,
             )
             self.encoder_forcing_embedding = nn.ModuleList([nn.Linear(w, w) for w in hid_channels])
+            self.decoder_forcing_latent_projection = nn.Linear(hid_channels[-1], hid_channels[-1])
             self.decoder_forcing_embedding = nn.ModuleList([nn.Linear(w, w) for w in reversed(hid_channels)])
 
 
@@ -554,8 +567,8 @@ class GraphAE(nn.Module):
             raise ValueError("Forcing and ocean batch sizes must match.")
 
     def encode_forcing(self, forcing: Optional[Tensor] = None,
-                       t: Optional[Tensor] = None) -> Optional[list[Tensor]]:
-        """Return finest-to-coarsest forcing features for reuse or caching."""
+                       t: Optional[Tensor] = None) -> Optional[tuple[list[Tensor], Tensor]]:
+        """Return per-level forcing features and the coarsest forcing latent."""
         if self.forcing_encoder is None:
             if forcing is not None:
                 raise ValueError("Forcing supplied but forcing_grid is not configured.")
@@ -573,26 +586,33 @@ class GraphAE(nn.Module):
         """
         encoder_input = dataclasses.replace(input, return_forcing_features=True)
 
-        z, forcing_features = self.encode(encoder_input)
+        encoder_output = self.encode(encoder_input)
         x, ice_presence_logits = self._decode(
-            z, input.time, input.context, forcing_features, return_ice_presence=True
+            encoder_output.latent, input.time, input.context, encoder_output.forcing_features,
+            forcing_latent=encoder_output.forcing_latent, return_ice_presence=True,
         )
 
         return GAEoutput(
             state=x,
-            latent=z,
+            latent=encoder_output.latent,
             ice_presence_logits=ice_presence_logits,
-            forcing_features=forcing_features if input.return_forcing_features else None,
+            forcing_latent=encoder_output.forcing_latent,
+            forcing_features=encoder_output.forcing_features if input.return_forcing_features else None,
         )
 
     def encode(self, input: GAErequest):
-        """Encode ocean state; configured forcing is required on its native grid."""
+        """Return the ocean latent and forcing latent, with optional per-level features."""
         self._check_forcing_batch(input.forcing, input.state)
-        forcing_features = self.encode_forcing(input.forcing, input.time)
+        forcing_output = self.encode_forcing(input.forcing, input.time)
+        forcing_features, forcing_latent = forcing_output if forcing_output is not None else (None, None)
         z = self._encode(input.state, input.time, input.context, forcing_features)
-        if input.return_forcing_features:
-            return z, forcing_features
-        return z
+
+        return GAEoutput(
+            latent=z,
+            forcing_latent=forcing_latent,
+            forcing_features=forcing_features if input.return_forcing_features else None,
+        )
+
 
     def _encode(self, x, t, c, forcing_features):
         # Compose context as timestamp features and given physical context
@@ -628,10 +648,12 @@ class GraphAE(nn.Module):
                forcing: Optional[Tensor] = None):
         """Decode ocean latent; configured forcing is required on its native grid."""
         self._check_forcing_batch(forcing, z)
-        forcing_features = self.encode_forcing(forcing, t)
-        return self._decode(z, t, c, forcing_features)
+        forcing_output = self.encode_forcing(forcing, t)
+        forcing_features, forcing_latent = forcing_output if forcing_output is not None else (None, None)
+        return self._decode(z, t, c, forcing_features, forcing_latent=forcing_latent)
 
-    def _decode(self, z, t, c, forcing_features, *, return_ice_presence: bool = False):
+    def _decode(self, z, t, c, forcing_features, *, forcing_latent: Optional[Tensor] = None,
+                return_ice_presence: bool = False):
         # Compose context as timestamp features and given physical context
         t = self.encode_date(t)
         if c is not None:
@@ -646,7 +668,13 @@ class GraphAE(nn.Module):
 
         context_idx = 0
         regional_logits = None
-        for i, d_block in enumerate(self.decoder):
+        # Lift the ocean latent to the coarsest mesh width before conditioning.
+        z = self.decoder[0](z)
+        if forcing_latent is not None:
+            z = z + self.decoder_forcing_latent_projection(forcing_latent)
+
+        for i in range(1, len(self.decoder)):
+            d_block = self.decoder[i]
             if isinstance(d_block, GraphPoolAttention):
                 z = z + self.decoder_context_embedding[context_idx](pooled_context[context_idx])
                 if forcing_features is not None:
