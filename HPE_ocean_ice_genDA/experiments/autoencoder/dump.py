@@ -187,21 +187,19 @@ def dump_to_latent(config):
                 forcing = rearrange(forcing.to("cuda", non_blocking=True), protocol)
                 forcing = torch.where(torch.isfinite(forcing), forcing, 0.0)
 
-            return GAErequest(state, timestamp, context, forcing, True)
+            return GAErequest(state, timestamp, context, forcing)
 
         for idx, batch in enumerate(dataloader):
             input = prepare_batch(batch)
 
-            z, ff = autoencoder.encode(input)
+            output = autoencoder.encode(input)
 
-            dumped_states.append(z.cpu().numpy())
+            dumped_states.append(output.latent.cpu().numpy())
             if has_forcing:
-                # The final forcing features are on the latent mesh.
-                f = ff[-1]
                 if idx == 0:
-                    dump_tmp_file.create_dataset("forcings", (num_rows, *f.shape[1:]), "float32")
-                dumped_forcings.append(f.cpu().numpy())
-            timestamps.append(date.cpu().numpy())
+                    dump_tmp_file.create_dataset("forcings", (num_rows, *output.forcing_latent.shape[1:]), "float32")
+                dumped_forcings.append(output.forcing_latent.cpu().numpy())
+            timestamps.append(input.time.cpu().numpy())
 
             if (idx + 1) % log_every == 0:
                 elapsed_time = time.time() - start_time
