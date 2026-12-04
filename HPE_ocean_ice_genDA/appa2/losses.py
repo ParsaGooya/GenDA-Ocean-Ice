@@ -308,7 +308,7 @@ class AELoss(nn.Module):
             raise ValueError(f"Unknown criterion: {criterion}")
         if ice_loss_config is not None:
             if criterion != ice_loss_config.criterion:
-                raise RuntimeError("Chosen ice_loss_config criterion is incomptatible with the AELoss class.")
+                raise RuntimeError("Chosen ice_loss_config's criterion is incomptatible with the AELoss class.")
         self.criterion = criterion
         self.ice_loss_config = ice_loss_config
         if weights is not None:
