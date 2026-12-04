@@ -27,7 +27,7 @@ from appa2.data.const import (
 
 
 from appa2.data.data_config import get_dataset_specs
-from appa2.data.dataloaders import get_dataloader
+from appa2.data.dataloaders import get_dataloader, prepare_batch
 from appa2.data.transforms import StandardizeTransform
 from appa2.date import split_daily_interval
 from appa2.nn.gae import GAErequest
@@ -163,34 +163,13 @@ def dump_to_latent(config):
             gc.collect()
 
 
-        def prepare_batch(batch: tuple[torch.Tensor, ...]):
-            if len(batch) == 3:
-                state, context, timestamp = batch
-                forcing = None
-            elif len(batch) == 4:
-                state, context, timestamp, forcing = batch
-            else:
-                raise ValueError(f"Expected 3 or 4 batch tensors, got {len(batch)}")
-
-            protocol = data_configs.rearange_protocol
-            target = rearrange(state.to("cuda", non_blocking=True), protocol)
-            context = rearrange(context.to("cuda", non_blocking=True), protocol)
-            timestamp = rearrange(
-                timestamp.to("cuda", non_blocking=True), "B T D -> (B T) D"
-            )
-
-            valid = torch.isfinite(target)
-            state = torch.where(valid, target, 0.0)
-            context = torch.where(torch.isfinite(context), context, 0.0)
-
-            if forcing is not None:
-                forcing = rearrange(forcing.to("cuda", non_blocking=True), protocol)
-                forcing = torch.where(torch.isfinite(forcing), forcing, 0.0)
-
-            return GAErequest(state, timestamp, context, forcing)
-
         for idx, batch in enumerate(dataloader):
-            input = prepare_batch(batch)
+            input = prepare_batch(
+                batch=batch,
+                device="cuda",
+                rearange_protocol=data_configs.rearange_protocol,
+                return_target=False,
+            )
 
             output = autoencoder.encode(input)
 
