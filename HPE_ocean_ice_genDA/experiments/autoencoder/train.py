@@ -86,18 +86,6 @@ def log_snapshots_plots(
             logs[f"valid/snapshots_{variable + suffix}"] = wandb.Image(fig)
             plt.close(fig)
 
-def clear_memory():
-    """
-    Release unused Python and CUDA memory.
-
-    Runs Python garbage collection and, when CUDA is available, clears cached CUDA
-    memory and collects unused inter-process CUDA allocations.
-    """
-    gc.collect()
-
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-        torch.cuda.ipc_collect()
 
 def train(
     runid: str,
@@ -113,7 +101,6 @@ def train(
         fork_lap: If starting from a checkpoint, the lap to fork from.
         lap: The current lap number.
     """
-    clear_memory()
     # DDP
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
@@ -212,7 +199,11 @@ def train(
     train_loader, valid_quant_loader, valid_quali_loader = (
         get_dataloader(
             dataset=dataset,
-            batch_size= min(cfg.train.batch_element_per_gpu, ceil(num_samples/world_size)),
+            batch_size=(
+                cfg.train.batch_element_per_gpu
+                if num_samples is None
+                else min(cfg.train.batch_element_per_gpu, ceil(num_samples / world_size))
+            ),
             num_workers=cfg.train.num_workers,
             prefetch_factor=cfg.train.get("prefetch_factor"),
             shuffle=shuffle,
@@ -450,7 +441,6 @@ def train(
             losses.append(torch.stack((loss.detach(), loss_output.ice_bce.detach())))
 
             del batch, input, target, loss_mask, output, loss_output, loss
-            clear_memory()
 
         # LR scheduler
         scheduler.step()
@@ -500,7 +490,6 @@ def train(
 
                 # Set all model's gradients to None
                 optimizer.zero_grad(set_to_none=True)
-                torch.cuda.empty_cache()
 
                 # Quantitative validation
                 valid_losses = []
@@ -530,13 +519,11 @@ def train(
                     surf_errors.append(rmse[:, :len(SURFACE_VARIABLES)])
                     depth_errors.append(rmse[:, len(SURFACE_VARIABLES):])
 
-                    del batch, input, output, x, target, loss_mask, mask, error
-                    clear_memory()
+                    del batch, input, output, x, target, loss_mask, loss_output, mask, error, rmse
 
                 valid_losses = torch.stack(valid_losses)
                 surf_errors = torch.cat(surf_errors)
                 depth_errors = torch.cat(depth_errors)
-                torch.cuda.empty_cache()
 
                 # Qualitative validation
                 snapshots = []
@@ -568,7 +555,6 @@ def train(
                     snapshots.append(pair[:, 0].unflatten(1, (len(snapshot_indices), 2)).contiguous())
                     dates.append(input.time.reshape(batch_size, trajectory_size, -1)[:, 0])
                     del batch, input, target, loss_mask, x, mask, pair
-                    clear_memory()
 
                 snapshots = torch.cat(snapshots)
                 dates = torch.cat(dates)
@@ -590,6 +576,7 @@ def train(
                 dist.gather(depth_errors, depth_rmse, dst=0)
                 dist.gather(snapshots, snapshots_list, dst=0)
                 dist.gather(dates, dates_list, dst=0)
+                del snapshots, dates, valid_losses, surf_errors, depth_errors
 
                 if rank == 0:
                     valid_losses, ice_bce = torch.cat(losses_list).cpu().unbind(dim=1)
@@ -613,17 +600,19 @@ def train(
                             ].item()
 
                     # Order snapshot gt/pred pairs by date and take n_snapshots first ones.
-                    snapshots = torch.cat(snapshots_list).cpu()
+                    snapshot_candidates = torch.cat(snapshots_list).cpu()
+                    del snapshots_list
                     dates = torch.cat(dates_list).cpu()
+                    del dates_list
                     dates = [d.tolist() for d in dates]
                     dates = [
                         f"{date[0]:04d}/{date[1]:02d}/{date[2]:02d} {date[3]:02d}h"
                         for date in dates
                     ]
-                    pairs = sorted(zip(dates, snapshots), key=lambda pair: pair[0]) ##PG: sort by date only
-                    dates, snapshots = zip(*pairs)
-                    dates = dates[:n_snapshots]
-                    snapshots = torch.stack(snapshots[:n_snapshots])
+                    selected = sorted(range(len(dates)), key=dates.__getitem__)[:n_snapshots]
+                    dates = [dates[index] for index in selected]
+                    snapshots = snapshot_candidates[selected]
+                    del snapshot_candidates
                     origin = "lower" if data_configs.grid in ("glorys", "glorys_25") else None
 
                     log_snapshots_plots(
@@ -644,8 +633,9 @@ def train(
                             runpath / "model_best.pth",
                         )
 
-                del snapshots, snapshots_list, valid_losses, losses_list
-                clear_memory()
+                    del snapshots, valid_losses, ice_bce
+                del losses_list, surface_rmse, depth_rmse
+                gc.collect()
 
                 # Reset to train after validation
                 ae.train()
