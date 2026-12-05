@@ -774,18 +774,19 @@ if __name__ == "__main__":
         overrides=args.overrides,
     )
 
+    default_num_gpus_per_node = 4
     if args.nodes is not None:
         assert args.gpus % args.nodes == 0, "Number of GPUs must be divisible by number of nodes."
 
         num_nodes = args.nodes
         num_gpus = args.gpus // num_nodes
 
-        if num_gpus > torch.cuda.device_count():
+        if num_gpus > default_num_gpus_per_node:
             raise ValueError(
-                f"Number of GPUs per node ({num_gpus}) exceeds available GPUs ({torch.cuda.device_count()})."
+                f"Number of GPUs per node ({num_gpus}) exceeds available GPUs ({default_num_gpus_per_node})."
             )
     else:
-        gpu_per_nodes = torch.cuda.device_count()  # gpu
+        gpu_per_nodes = default_num_gpus_per_node  # gpu
         num_nodes = args.gpus // gpu_per_nodes if args.gpus >= gpu_per_nodes else 1
         num_gpus = min(args.gpus, gpu_per_nodes)  # Local number of GPUs.
 
