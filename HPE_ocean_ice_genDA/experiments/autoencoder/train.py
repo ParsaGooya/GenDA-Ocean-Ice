@@ -19,10 +19,6 @@ from functools import partial
 from omegaconf import DictConfig, OmegaConf, open_dict
 
 import torch
-import torch.distributed as dist
-from torch.amp.grad_scaler import GradScaler
-from torch.nn.parallel import DistributedDataParallel
-
 import appa2
 
 from appa2.config import PATH_AE
@@ -105,6 +101,10 @@ def train(
         fork_lap: If starting from a checkpoint, the lap to fork from.
         lap: The current lap number.
     """
+    import torch
+    import torch.distributed as dist
+    from torch.amp.grad_scaler import GradScaler
+    from torch.nn.parallel import DistributedDataParallel
     # DDP
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
