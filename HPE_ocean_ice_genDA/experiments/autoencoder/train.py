@@ -9,8 +9,8 @@ import os
 import re
 import wandb
 import matplotlib.pyplot as plt
-import os
 import time
+import gc
 from einops import rearrange
 from math import ceil
 from tqdm import trange
@@ -37,7 +37,8 @@ from appa2.data.const import (
 
 from appa2.data.dataloaders import get_dataloader, prepare_batch
 from appa2.data.transforms import StandardizeTransform
-from appa2.diagnostics.plots import plot_image_grid
+from appa2.diagnostics.plots import HorizontalGradientMagnitude, plot_image_grid
+from appa2.grid import create_original_grid
 from appa2.losses import AELoss, dynamic_ice_loss_config, get_weights, get_area_weights
 from appa2.optim import get_optimizer, safe_gd_step
 
@@ -48,27 +49,23 @@ cloudpickle.register_pickle_by_value(appa2)
 
 def log_snapshots_plots(
     logs: dict,
-    snapshots: torch.Tensor, 
-    dates: Sequence[str], 
+    snapshots: torch.Tensor,
+    dates: Sequence[str],
     snapshot_variables: list[str],
-    snapshot_grad_variables: list[str],  
-    origin: str | None = "lower"
-):
-    """
-    snapshots is the tensor of shape (n_snapshors, variables, 2, lat, lon)
-    gathering snapshots across ranks for the requested variables for the
-    two sources being truth [0] and prediction [1].
+    snapshot_grad_variables: list[str],
+    channel_by_name: dict[str, int],
+    origin: str | None = "lower",
+    gradient_calculator: HorizontalGradientMagnitude | None = None,
+) -> None:
+    """Log snapshots shaped (dates, variables, 2, lat, lon), with truth first."""
+    for suffix, variables in (("", snapshot_variables), ("_grad", snapshot_grad_variables)):
+        for variable in variables:
+            panels = snapshots[:, channel_by_name[variable]]
+            if suffix == "_grad":
+                if gradient_calculator is None:
+                    raise ValueError("Gradient snapshot requests require a gradient_calculator diagnostic.")
+                panels = gradient_calculator(panels)
 
-    dates must be a a sequence of the same length as snapshots.
-    """
-    for type, variables in zip(('', '_grad'), (snapshot_variables, snapshot_grad_variables)):
-        for index, variable in enumerate(variables):
-            
-            if type == '_grad':
-                panels = grad(snapshots[:, index])
-            else:
-                panels = snapshots[:, index]
-            
             truth = panels[:, 0]
             finite_truth = truth[torch.isfinite(truth)]
             vmin = finite_truth.min().item() if finite_truth.numel() else None
@@ -82,10 +79,25 @@ def log_snapshots_plots(
                 x_titles=dates,
                 fontsize=24,
                 tex_font=False,
-                origin= origin,
+                origin=origin,
             )
-            logs[f"valid/snapshots_{variable + type}"] = wandb.Image(fig)
+            if suffix == "_grad":
+                fig.suptitle("Gradient magnitude (standardized units per grid cell)")
+            logs[f"valid/snapshots_{variable + suffix}"] = wandb.Image(fig)
             plt.close(fig)
+
+def clear_memory():
+    """
+    Release unused Python and CUDA memory.
+
+    Runs Python garbage collection and, when CUDA is available, clears cached CUDA
+    memory and collects unused inter-process CUDA allocations.
+    """
+    gc.collect()
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.ipc_collect()
 
 def train(
     runid: str,
@@ -101,7 +113,7 @@ def train(
         fork_lap: If starting from a checkpoint, the lap to fork from.
         lap: The current lap number.
     """
-
+    clear_memory()
     # DDP
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
@@ -123,20 +135,26 @@ def train(
     # Data
     n_valid_samples = cfg.valid.n_valid_samples
     n_snapshots = cfg.valid.n_valid_snapshots
-    snapshot_variables = cfg.valid.get("snapshot_variables", ["zos"])
-    if not snapshot_variables or isinstance(snapshot_variables, str):
-        raise ValueError("valid.snapshot_variables must be a nonempty list of surface variables.")
-    snapshot_grad_vars = [name.removesuffix("_grad") for name in snapshot_variables if name.endswith("_grad")]
-    snapshot_variables = [name for name in snapshot_variables if not name.endswith("_grad")]
-    unknown = [name for name in snapshot_variables if name not in SURFACE_VARIABLES]
-    unknown_grads = [name for name in snapshot_grad_vars if name not in SURFACE_VARIABLES]
+    snapshot_names = cfg.valid.get("snapshot_variables", ["zos"])
+    if (
+        not OmegaConf.is_list(snapshot_names) and not isinstance(snapshot_names, list)
+    ) or not snapshot_names or any(not isinstance(name, str) for name in snapshot_names):
+        raise ValueError("valid.snapshot_variables must be a nonempty list of variable names.")
+
+    snapshot_variables = [name for name in snapshot_names if not name.endswith("_grad")]
+    snapshot_grad_variables = [
+        name.removesuffix("_grad") for name in snapshot_names if name.endswith("_grad")
+    ]
+    snapshot_channels = list(dict.fromkeys(snapshot_variables + snapshot_grad_variables))
+    unknown = [name for name in snapshot_channels if name not in SURFACE_VARIABLES]
     if unknown:
-        raise ValueError(f"Unknown snapshot variables {unknown}. Choose from {SURFACE_VARIABLES}.")
-    if unknown_grads:
-        raise ValueError(f"Unknown snapshot gradient variables {unknown_grads}. "
-                         f"Choose from {list(var + "_grad" for var in SURFACE_VARIABLES)}.")
-  
-    snapshot_indices = [SURFACE_VARIABLES.index(name) for name in snapshot_variables]
+        raise ValueError(
+            f"Unknown snapshot variables {unknown}. Choose from {SURFACE_VARIABLES}, "
+            "with an optional '_grad' suffix."
+        )
+
+    channel_by_name = {name: index for index, name in enumerate(snapshot_channels)}
+    snapshot_indices = [SURFACE_VARIABLES.index(name) for name in snapshot_channels]
     lnum_samples = [
         None,
         # Pad the number of samples to be divisible by the world size
@@ -145,8 +163,14 @@ def train(
     ]
 
 
-    data_configs = get_dataset_specs(cfg.grids.main)    
-  
+    data_configs = get_dataset_specs(cfg.grids.main)
+    snapshot_gradient_calculator = None
+    if snapshot_grad_variables:
+        if rank == 0:
+            coords, _ = create_original_grid(data_configs.grid)
+            snapshot_gradient_calculator = HorizontalGradientMagnitude(data_configs.grid, coords)
+            del coords, _
+
     has_forcing = cfg.grids.get("forcing", None) is not None
     FORCING_VARIABLES = ATM_FORCING_VARIABLES if has_forcing else []
 
@@ -188,14 +212,14 @@ def train(
     train_loader, valid_quant_loader, valid_quali_loader = (
         get_dataloader(
             dataset=dataset,
-            batch_size=cfg.train.batch_element_per_gpu,
+            batch_size= min(cfg.train.batch_element_per_gpu, ceil(num_samples/world_size)),
             num_workers=cfg.train.num_workers,
             prefetch_factor=cfg.train.get("prefetch_factor"),
             shuffle=shuffle,
             rank=rank,
             world_size=world_size,
         )
-        for dataset, shuffle in zip(datasets, shuffles)
+        for dataset, shuffle, num_samples in zip(datasets, shuffles, lnum_samples)
     )
 
     # Model
@@ -425,6 +449,9 @@ def train(
 
             losses.append(torch.stack((loss.detach(), loss_output.ice_bce.detach())))
 
+            del batch, input, target, loss_mask, output, loss_output, loss
+            clear_memory()
+
         # LR scheduler
         scheduler.step()
 
@@ -503,7 +530,8 @@ def train(
                     surf_errors.append(rmse[:, :len(SURFACE_VARIABLES)])
                     depth_errors.append(rmse[:, len(SURFACE_VARIABLES):])
 
-                    del output, input, target
+                    del batch, input, output, x, target, loss_mask, mask, error
+                    clear_memory()
 
                 valid_losses = torch.stack(valid_losses)
                 surf_errors = torch.cat(surf_errors)
@@ -539,7 +567,8 @@ def train(
                     )
                     snapshots.append(pair[:, 0].unflatten(1, (len(snapshot_indices), 2)).contiguous())
                     dates.append(input.time.reshape(batch_size, trajectory_size, -1)[:, 0])
-                    del x, input, target
+                    del batch, input, target, loss_mask, x, mask, pair
+                    clear_memory()
 
                 snapshots = torch.cat(snapshots)
                 dates = torch.cat(dates)
@@ -597,25 +626,16 @@ def train(
                     snapshots = torch.stack(snapshots[:n_snapshots])
                     origin = "lower" if data_configs.grid in ("glorys", "glorys_25") else None
 
-                    for index, variable in enumerate(snapshot_variables):
-                        panels = snapshots[:, index]
-                        truth = panels[:, 0]
-                        finite_truth = truth[torch.isfinite(truth)]
-                        vmin = finite_truth.min().item() if finite_truth.numel() else None
-                        vmax = finite_truth.max().item() if finite_truth.numel() else None
-
-                        fig = plot_image_grid(
-                            rearrange(panels, "B P ... -> (P B) ..."),
-                            shape=(2, len(dates)),
-                            vmin=vmin,
-                            vmax=vmax,
-                            x_titles=dates,
-                            fontsize=24,
-                            tex_font=False,
-                            origin="lower" if data_configs.grid in ("glorys", "glorys_25") else None,
-                        )
-                        logs[f"valid/snapshots_{variable}"] = wandb.Image(fig)
-                        plt.close(fig)
+                    log_snapshots_plots(
+                        logs=logs,
+                        snapshots=snapshots,
+                        dates=dates,
+                        snapshot_variables=snapshot_variables,
+                        snapshot_grad_variables=snapshot_grad_variables,
+                        channel_by_name=channel_by_name,
+                        origin=origin,
+                        gradient_calculator=snapshot_gradient_calculator,
+                    )
 
                     if logs["valid/losses/mean"] < best_val_loss:
                         best_val_loss = logs["valid/losses/mean"]
@@ -625,7 +645,7 @@ def train(
                         )
 
                 del snapshots, snapshots_list, valid_losses, losses_list
-                torch.cuda.empty_cache()
+                clear_memory()
 
                 # Reset to train after validation
                 ae.train()
