@@ -66,10 +66,13 @@ def log_snapshots_plots(
                     raise ValueError("Gradient snapshot requests require a gradient_calculator diagnostic.")
                 panels = gradient_calculator(panels)
 
-            truth = panels[:, 0]
-            finite_truth = truth[torch.isfinite(truth)]
-            vmin = finite_truth.min().item() if finite_truth.numel() else None
-            vmax = finite_truth.max().item() if finite_truth.numel() else None
+            if variable == "ice_mask":
+                vmin, vmax = 0.0, 1.0
+            else:
+                truth = panels[:, 0]
+                finite_truth = truth[torch.isfinite(truth)]
+                vmin = finite_truth.min().item() if finite_truth.numel() else None
+                vmax = finite_truth.max().item() if finite_truth.numel() else None
 
             fig = plot_image_grid(
                 rearrange(panels, "B P ... -> (P B) ..."),
@@ -80,6 +83,7 @@ def log_snapshots_plots(
                 fontsize=24,
                 tex_font=False,
                 origin=origin,
+                plot_error=True
             )
             if suffix == "_grad":
                 fig.suptitle("Gradient magnitude (standardized units per grid cell)")
@@ -128,20 +132,29 @@ def train(
     ) or not snapshot_names or any(not isinstance(name, str) for name in snapshot_names):
         raise ValueError("valid.snapshot_variables must be a nonempty list of variable names.")
 
+    predict_ice_presence = cfg.ae.get("predict_ice_presence", False)
+    plot_ice_mask = "ice_mask" in snapshot_names
+    if plot_ice_mask and not predict_ice_presence:
+        raise ValueError("The ice_mask snapshot requires ae.predict_ice_presence=True.")
+
     snapshot_variables = [name for name in snapshot_names if not name.endswith("_grad")]
     snapshot_grad_variables = [
         name.removesuffix("_grad") for name in snapshot_names if name.endswith("_grad")
     ]
-    snapshot_channels = list(dict.fromkeys(snapshot_variables + snapshot_grad_variables))
+    snapshot_channels = list(dict.fromkeys(
+        [name for name in snapshot_variables if name != "ice_mask"] + snapshot_grad_variables
+    ))
     unknown = [name for name in snapshot_channels if name not in SURFACE_VARIABLES]
     if unknown:
         raise ValueError(
             f"Unknown snapshot variables {unknown}. Choose from {SURFACE_VARIABLES}, "
-            "with an optional '_grad' suffix."
+            "with an optional '_grad' suffix, or use 'ice_mask' with the ice-presence head."
         )
 
     channel_by_name = {name: index for index, name in enumerate(snapshot_channels)}
     snapshot_indices = [SURFACE_VARIABLES.index(name) for name in snapshot_channels]
+    if plot_ice_mask:
+        channel_by_name["ice_mask"] = len(snapshot_channels)
     lnum_samples = [
         None,
         # Pad the number of samples to be divisible by the world size
@@ -169,7 +182,6 @@ def train(
         depth_dim_name=data_configs.depth_dim_name
     )
 
-    predict_ice_presence = cfg.ae.get("predict_ice_presence", False)
     ice_weight_ratio = cfg.loss.get("open_covered_sic_weight_ratio")
     # Keep missing targets visible to the loss. prepare_batch still fills model inputs.
     fill_nans = cfg.train.get("fill_nans", False) and ice_weight_ratio is None and not predict_ice_presence
@@ -539,22 +551,39 @@ def train(
                     )
 
                     with torch.autocast(device_type="cuda", dtype=precision):
-                        x = ae(input).state
+                        output = ae(input)
+                    x = output.state
                     # Use the same valid cells for truth and reconstruction.
                     mask = loss_mask[..., snapshot_indices] & metric_support[:, snapshot_indices]
                     pair = torch.stack(
                         (target[..., snapshot_indices], x[..., snapshot_indices].float()), dim=-1
                     )
                     pair = pair.masked_fill(~mask[..., None], torch.nan)
+                    if plot_ice_mask:
+                        sic_index = ice_config.indices[0]
+                        concentration = target[..., sic_index]
+                        logits = output.ice_presence_logits
+                        valid_ice = (
+                            loss_mask[..., sic_index]
+                            & metric_support[:, sic_index]
+                            & torch.isfinite(concentration)
+                            & torch.isfinite(logits)
+                        )
+                        ice_pair = torch.stack(
+                            (concentration > ice_config.threshold, logits >= 0), dim=-1
+                        ).to(pair.dtype)
+                        ice_pair = ice_pair.masked_fill(~valid_ice[..., None], torch.nan)
+                        pair = torch.cat((pair, ice_pair.unsqueeze(-2)), dim=-2)
+                        del concentration, logits, valid_ice, ice_pair
                     pair = rearrange(
                         pair.flatten(-2),
                         data_configs.rearange_protocol_inverse,
                         Lon=longitude_size,
                         B=batch_size,
                     )
-                    snapshots.append(pair[:, 0].unflatten(1, (len(snapshot_indices), 2)).contiguous())
+                    snapshots.append(pair[:, 0].unflatten(1, (len(channel_by_name), 2)).contiguous())
                     dates.append(input.time.reshape(batch_size, trajectory_size, -1)[:, 0])
-                    del batch, input, target, loss_mask, x, mask, pair
+                    del batch, input, target, loss_mask, output, x, mask, pair
 
                 snapshots = torch.cat(snapshots)
                 dates = torch.cat(dates)
