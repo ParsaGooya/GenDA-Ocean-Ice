@@ -368,6 +368,8 @@ class GraphAE(nn.Module):
             ]
 
         self.forcing_encoder = None
+        self.encoder_forcing_latent_projection = None
+        self.decoder_forcing_latent_projection = None
         if forcing_grid is not None:
             if forcing_grid not in get_args(SUPPORTED_GRIDS):
                 raise ValueError(f"Unsupported forcing grid {forcing_grid}.")
@@ -391,11 +393,9 @@ class GraphAE(nn.Module):
             self.encoder_forcing_embedding = nn.ModuleList([nn.Linear(w, w) for w in hid_channels])
             self.decoder_forcing_embedding = nn.ModuleList([nn.Linear(w, w) for w in reversed(hid_channels)])
 
-            self.encoder_forcing_latent_projection = None
-            self.decoder_forcing_latent_projection = None
             if forcing_latent_injection in ("encoder", "both"):
                 self.encoder_forcing_latent_projection = nn.Linear(hid_channels[-1], hid_channels[-1])
-            elif forcing_latent_injection in ("decoder", "both"):
+            if forcing_latent_injection in ("decoder", "both"):
                 self.decoder_forcing_latent_projection = nn.Linear(hid_channels[-1], hid_channels[-1])
 
         # CREATE AE ARCHITECTURE
@@ -640,7 +640,9 @@ class GraphAE(nn.Module):
         x = x + self.encoder_context_embedding[context_idx](hr_context)
 
         for ind, e_block in enumerate(self.encoder):
-            
+            if ind == len(self.encoder) - 1 and self.encoder_forcing_latent_projection is not None:
+                x = x + self.encoder_forcing_latent_projection(forcing_latent)
+            x = e_block(x)
             if isinstance(e_block, GraphPoolAttention):
                 context_idx += 1
                 x = x + self.encoder_context_embedding[context_idx](
@@ -650,10 +652,6 @@ class GraphAE(nn.Module):
                     x = x + self.encoder_forcing_embedding[context_idx - 1](
                         forcing_features[context_idx - 1]
                     )
-            elif ind == len(self.encoder) - 1 and self.encoder_forcing_latent_projection is not None:
-                x = x + self.encoder_forcing_latent_projection(forcing_latent)
-            else:
-                x = e_block(x)
 
         x = self.saturate(x)
 
