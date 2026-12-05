@@ -1,5 +1,5 @@
 name: "ico7to5_c${.latent_channels}"
-latent_channels: 256
+latent_channels: 512
 
 hid_channels: [192, 512, 1024]
 heads: [3, 4, 4]
@@ -20,4 +20,4 @@ checkpointing: true
 identity_init: false
 use_xfa: True
 
-noise_level: 0.0
+noise_level: 0.1
