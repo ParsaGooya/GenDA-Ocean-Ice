@@ -243,6 +243,7 @@ class GraphAE(nn.Module):
         forcing_pooling_area: Optional[Sequence[float]] = None,
         forcing_pooling_method: str = "distance",
         predict_ice_presence: bool = False,
+        forcing_latent_injection: str = "both", # "encoder", "decoder", "both" 
         **kwargs,
     ):
         super().__init__()
@@ -269,6 +270,9 @@ class GraphAE(nn.Module):
         else:
             self.polar_cap_filter = None
 
+        if forcing_latent_injection not in ("encoder", "decoder", "both"):
+            raise ValueError(f"Unknown forcing_latent_injection: {forcing_latent_injection}. "
+                             "Must be 'encoder', 'decoder', or 'both'.")
         # CREATE PROBLEM-RELATED FEATURES
         # Full-sphere reference meshes.
         icospheres = [Icosphere(N) for N in ico_divisions]
@@ -383,10 +387,16 @@ class GraphAE(nn.Module):
                 dropout=dropout, checkpointing=checkpointing, use_xfa=use_xfa,
                 identity_init=identity_init,
             )
+            
             self.encoder_forcing_embedding = nn.ModuleList([nn.Linear(w, w) for w in hid_channels])
-            self.decoder_forcing_latent_projection = nn.Linear(hid_channels[-1], hid_channels[-1])
             self.decoder_forcing_embedding = nn.ModuleList([nn.Linear(w, w) for w in reversed(hid_channels)])
 
+            self.encoder_forcing_latent_projection = None
+            self.decoder_forcing_latent_projection = None
+            if forcing_latent_injection in ("encoder", "both"):
+                self.encoder_forcing_latent_projection = nn.Linear(hid_channels[-1], hid_channels[-1])
+            elif forcing_latent_injection in ("decoder", "both"):
+                self.decoder_forcing_latent_projection = nn.Linear(hid_channels[-1], hid_channels[-1])
 
         # CREATE AE ARCHITECTURE
 
@@ -605,7 +615,7 @@ class GraphAE(nn.Module):
         self._check_forcing_batch(input.forcing, input.state)
         forcing_output = self.encode_forcing(input.forcing, input.time)
         forcing_features, forcing_latent = forcing_output if forcing_output is not None else (None, None)
-        z = self._encode(input.state, input.time, input.context, forcing_features)
+        z = self._encode(input.state, input.time, input.context, forcing_features, forcing_latent=forcing_latent)
 
         return GAEoutput(
             latent=z,
@@ -614,7 +624,8 @@ class GraphAE(nn.Module):
         )
 
 
-    def _encode(self, x, t, c, forcing_features):
+    def _encode(self, x, t, c, forcing_features, 
+                *, forcing_latent: Optional[Tensor] = None):
         # Compose context as timestamp features and given physical context
         x = x[..., self.polar_mask, :] ##PG: If a polar cap fileter is used, the input shape will be different from the output shape. This is to ensure that the input shape is consistent with the output shape.
         t = self.encode_date(t)
@@ -628,8 +639,8 @@ class GraphAE(nn.Module):
         context_idx = 0
         x = x + self.encoder_context_embedding[context_idx](hr_context)
 
-        for e_block in self.encoder:
-            x = e_block(x)
+        for ind, e_block in enumerate(self.encoder):
+            
             if isinstance(e_block, GraphPoolAttention):
                 context_idx += 1
                 x = x + self.encoder_context_embedding[context_idx](
@@ -639,6 +650,10 @@ class GraphAE(nn.Module):
                     x = x + self.encoder_forcing_embedding[context_idx - 1](
                         forcing_features[context_idx - 1]
                     )
+            elif ind == len(self.encoder) - 1 and self.encoder_forcing_latent_projection is not None:
+                x = x + self.encoder_forcing_latent_projection(forcing_latent)
+            else:
+                x = e_block(x)
 
         x = self.saturate(x)
 
@@ -670,7 +685,7 @@ class GraphAE(nn.Module):
         regional_logits = None
         # Lift the ocean latent to the coarsest mesh width before conditioning.
         z = self.decoder[0](z)
-        if forcing_latent is not None:
+        if self.decoder_forcing_latent_projection is not None:
             z = z + self.decoder_forcing_latent_projection(forcing_latent)
 
         for i in range(1, len(self.decoder)):
