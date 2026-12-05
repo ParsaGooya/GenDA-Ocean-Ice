@@ -805,7 +805,7 @@ if __name__ == "__main__":
             name=f"appa2 ae {runid}",
             nodes=num_nodes,
             cpus=args.cpus_per_gpu * num_gpus,
-            # gpus=num_gpus,
+            gpus=num_gpus,
             ram=ram,
             time=args.time,
             partition=args.partition,
