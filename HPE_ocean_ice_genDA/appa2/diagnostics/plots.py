@@ -124,8 +124,8 @@ def plot_image_grid(
         data = torch.cat((data, error), dim=0)
         rows += 1
         if y_titles is None:
-            y_titles = ["Target", "Prediction"]
-        y_titles = [*y_titles, *[""] * (2 - len(y_titles)), "Target - Prediction"]
+            y_titles = ["y", "y_{hat}"]
+        y_titles = [*y_titles, *[""] * (2 - len(y_titles)), "y - y_{hat}"]
 
     H, W = data[0].shape
 
