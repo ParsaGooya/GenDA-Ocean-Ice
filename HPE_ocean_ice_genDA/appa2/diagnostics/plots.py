@@ -91,6 +91,7 @@ def plot_image_grid(
     tex_font: bool = True,
     origin: Optional[str] = None,
     roll_longitude: bool = False,
+    plot_error: bool = False,
 ) -> Figure:
     """A function to display data images on a grid.
 
@@ -109,15 +110,27 @@ def plot_image_grid(
         fontsize: The fontsize of the x/y titles. Defaults to 32.
         origin: Place the first row at the top ("upper") or bottom ("lower").
                 None uses the Matplotlib default.
+        plot_error: Append an autoscaled target-minus-prediction row. Requires
+            two input rows in target, prediction order.
 
     Returns:
         The figure containing the differents data images in the specified grid.
     """
 
+    rows, columns = shape
+    if plot_error:
+
+        error = data[:columns] - data[columns:]
+        data = torch.cat((data, error), dim=0)
+        rows += 1
+        if y_titles is None:
+            y_titles = ["Target", "Prediction"]
+        y_titles = [*y_titles, *[""] * (2 - len(y_titles)), "Target - Prediction"]
+
     H, W = data[0].shape
 
-    figsize = (figsize * shape[1], figsize * shape[0] * H / W)
-    f, a = plt.subplots(shape[0], shape[1], figsize=figsize)
+    figsize = (figsize * columns, figsize * rows * H / W)
+    f, a = plt.subplots(rows, columns, figsize=figsize, squeeze=False)
 
     if tex_font:
         plt.rc("text", usetex=True)
@@ -132,28 +145,22 @@ def plot_image_grid(
     cmap = mpl.colormaps.get_cmap(cmap)
     cmap.set_bad(color=masked_values_color)
 
-    for i in range(shape[0]):
-        for j in range(shape[1]):
-            if shape[0] == 1 and shape[1] == 1:
-                ax = a
-            elif shape[0] == 1:
-                ax = a[j]
-            elif shape[1] == 1:
-                ax = a[i]
-            else:
-                ax = a[i, j]
+    for i in range(rows):
+        for j in range(columns):
+            ax = a[i, j]
+            index = i * columns + j
 
             if not axis:
                 ax.axis("off")
 
             if mask is not None:
                 ax.imshow(mask, cmap="grey", origin=origin)
-            if vmin is not None and vmax is not None:
-                vmin_val = vmin[i * shape[1] + j] if isinstance(vmin, Iterable) else vmin
-                vmax_val = vmax[i * shape[1] + j] if isinstance(vmax, Iterable) else vmax
-                ax.imshow(data[i * shape[1] + j], cmap=cmap, vmin=vmin_val, vmax=vmax_val, origin=origin)
+            if vmin is not None and vmax is not None and not (plot_error and i == 2):
+                vmin_val = vmin[index] if isinstance(vmin, Iterable) else vmin
+                vmax_val = vmax[index] if isinstance(vmax, Iterable) else vmax
+                ax.imshow(data[index], cmap=cmap, vmin=vmin_val, vmax=vmax_val, origin=origin)
             else:
-                ax.imshow(data[i * shape[1] + j], cmap=cmap, alpha=0.9, origin=origin)
+                ax.imshow(data[index], cmap=cmap, alpha=0.9, origin=origin)
 
     plt.tight_layout()
     if isinstance(border, float):
@@ -163,15 +170,10 @@ def plot_image_grid(
 
     if x_titles:
         for j, title in enumerate(x_titles):
-            if len(a.shape) == 1:
-                col_pos = a[j].get_position().bounds
-                top_row_pos = a[j].get_position().bounds
-            else:
-                col_pos = a[0, j].get_position().bounds
-                top_row_pos = a[0, j].get_position().bounds
+            col_pos = a[0, j].get_position().bounds
             f.text(
                 col_pos[0] + col_pos[2] / 2,
-                top_row_pos[1] + top_row_pos[3] + 0.005,
+                col_pos[1] + col_pos[3] + 0.005,
                 r"\textbf{" + title + r"}" if tex_font else title,
                 ha="center",
                 va="bottom",
@@ -180,10 +182,7 @@ def plot_image_grid(
 
     if y_titles:
         for i, title in enumerate(y_titles):
-            if len(a.shape) == 1:
-                row_pos = a[i].get_position().bounds
-            else:
-                row_pos = a[i, 0].get_position().bounds
+            row_pos = a[i, 0].get_position().bounds
             f.text(
                 row_pos[0] - 0.0095,
                 row_pos[1] + row_pos[3] / 2,
