@@ -720,7 +720,7 @@ if __name__ == "__main__":
         default=None,
         help="Enforces a number of nodes. Useful to avoid needing full nodes.",
     )
-    parser.add_argument("--ram", type=str, default="60GB", help="Amount of RAM per GPU.")
+    parser.add_argument("--ram", type=str, default="120GB", help="Amount of RAM per GPU.")
     parser.add_argument("--time", type=str, default="12:00:00", help="Time limit.")
     parser.add_argument(
         "--partition",
@@ -779,8 +779,13 @@ if __name__ == "__main__":
 
         num_nodes = args.nodes
         num_gpus = args.gpus // num_nodes
+
+        if num_gpus > torch.cuda.device_count():
+            raise ValueError(
+                f"Number of GPUs per node ({num_gpus}) exceeds available GPUs ({torch.cuda.device_count()})."
+            )
     else:
-        gpu_per_nodes = 4  # gpu
+        gpu_per_nodes = torch.cuda.device_count()  # gpu
         num_nodes = args.gpus // gpu_per_nodes if args.gpus >= gpu_per_nodes else 1
         num_gpus = min(args.gpus, gpu_per_nodes)  # Local number of GPUs.
 
