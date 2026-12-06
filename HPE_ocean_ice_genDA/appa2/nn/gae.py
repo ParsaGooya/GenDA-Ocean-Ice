@@ -395,6 +395,8 @@ class GraphAE(nn.Module):
 
             if forcing_latent_injection in ("encoder", "both"):
                 self.encoder_forcing_latent_projection = nn.Linear(hid_channels[-1], hid_channels[-1])
+                # nn.init.zeros_(self.encoder_forcing_latent_projection.weight)
+                # nn.init.zeros_(self.encoder_forcing_latent_projection.bias)
             if forcing_latent_injection in ("decoder", "both"):
                 self.decoder_forcing_latent_projection = nn.Linear(hid_channels[-1], hid_channels[-1])
 
