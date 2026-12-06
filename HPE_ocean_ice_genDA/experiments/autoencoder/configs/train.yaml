@@ -5,6 +5,7 @@ defaults:
 ae:
   predict_ice_presence: true
   use_xfa: false
+  forcing_latent_injection: decoder
 
 grids:
   main: glorys_25

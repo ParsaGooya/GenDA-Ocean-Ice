@@ -85,7 +85,7 @@ def plot_image_grid(
     vmax: Optional[Union[List[float], float]] = None,
     x_titles: Optional[List[str]] = None,
     y_titles: Optional[List[str]] = None,
-    fontsize: int = 32,
+    fontsize: int = 15,
     border=0.1,
     masked_values_color: str = "white",
     tex_font: bool = True,

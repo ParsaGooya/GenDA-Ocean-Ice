@@ -81,8 +81,7 @@ def log_snapshots_plots(
                 origin=origin,
                 plot_error=True
             )
-            if suffix == "_grad":
-                fig.suptitle("Gradient magnitude (standardized units per grid cell)")
+
             logs[f"valid/snapshots_{variable + suffix}"] = wandb.Image(fig)
             plt.close(fig)
 
