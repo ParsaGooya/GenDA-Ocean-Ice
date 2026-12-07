@@ -1,7 +1,9 @@
 #!/bin/bash
 #SBATCH --job-name=jlab               # Job name
 #SBATCH --nodes=1
+#SBATCH --gpus=1
 #SBATCH --time=04:00:00               # Time limit hrs:min:sec
+
 
 port=45119 
 cd /home/users/e45119/GenDA/HPE_ocean_ice_genDA || exit 1
