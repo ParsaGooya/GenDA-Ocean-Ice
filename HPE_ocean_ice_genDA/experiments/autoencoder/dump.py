@@ -12,7 +12,6 @@ import wandb
 
 from dawgz import after, job, schedule
 from datetime import date, timedelta
-from einops import rearrange
 from omegaconf import OmegaConf
 from pathlib import Path
 
@@ -30,7 +29,6 @@ from appa2.data.data_config import get_dataset_specs
 from appa2.data.dataloaders import get_dataloader, prepare_batch
 from appa2.data.transforms import StandardizeTransform
 from appa2.date import split_daily_interval
-from appa2.nn.gae import GAErequest
 from appa2.save import load_auto_encoder
 
 
@@ -271,7 +269,8 @@ def dump_to_latent(config):
 
 
 if __name__ == "__main__":
-    config = compose("configs/dump.yaml", overrides=sys.argv[1:])
+    config_path = "/home/users/e45119/GenDA/HPE_ocean_ice_genDA/experiments/autoencoder/configs/dump.yaml"
+    config = compose(config_path, overrides=sys.argv[1:])
     OmegaConf.set_readonly(config, False)
     OmegaConf.set_struct(config, False)
 

@@ -1,7 +1,7 @@
-model_path: ???  # /.../id/lap
+model_path: /lus/scratch/PGooya/experiments/autoencoders/3pl3d01l/2  # /.../id/lap
 dump_name: "glorys-era5.h5"
 
-checkpoint: last  # or best
+checkpoint: best  # or best
 
 # Unset endpoints default to the dataset's training split.
 start_date: null
