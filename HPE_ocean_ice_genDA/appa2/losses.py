@@ -235,7 +235,7 @@ class dynamic_ice_loss_config:
         
         ice_bce = self._ice_presence_loss(ice_presence_logits, target[..., 0], weights[..., 0])
         
-        return reconstruction, self.ice_presence_weight * ice_bce
+        return reconstruction, ice_bce
 
     def _ice_presence_loss(self, logits: Tensor, concentration: Tensor, weights: Tensor) -> Tensor:
         
@@ -391,4 +391,4 @@ class AELoss(nn.Module):
         if ice_presence_logits is None:
             return AELossOutput(reconstruction, reconstruction, reconstruction.new_zeros(()))
         
-        return AELossOutput(reconstruction + ice_bce, reconstruction, ice_bce)
+        return AELossOutput(reconstruction + ice_bce * ice_config.ice_presence_weight, reconstruction, ice_bce)
