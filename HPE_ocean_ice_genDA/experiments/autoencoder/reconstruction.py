@@ -48,11 +48,10 @@ from appa2.data.const import (
     SURFACE_VARIABLES,
 )
 from appa2.data.data_config import get_dataset_specs
-from appa2.data.dataloaders import get_dataloader
+from appa2.data.dataloaders import get_dataloader, prepare_batch
 from appa2.data.transforms import StandardizeTransform
 from appa2.date import get_date_features, split_daily_interval
 from appa2.losses import get_area_weights, get_weights
-from appa2.nn.gae import GAErequest
 from appa2.save import load_auto_encoder
 
 
@@ -77,6 +76,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
     ae = load_auto_encoder(model_path, model_name="model", device=device).to(device).eval()
     has_forcing = train_config.ae.get("forcing_grid") is not None
     forcing_variables = ATM_FORCING_VARIABLES if has_forcing else []
+    get_error_cov = config.get("calculate_error_cov", False)
 
     standardize = StandardizeTransform(
         config.get("state_stats_path") or specs.path_stat_state,
@@ -118,7 +118,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
         level_weighting_method=loss.get("level_weighting_method", "grid_size"),
         decay_scale=loss.get("decay_scale"),
     )
-    support = (weights.T > 0).to(device) & ae.polar_mask[:, None]
+    positive_weight = (weights.T > 0).to(device)
     del weights
     channel_names = SURFACE_VARIABLES + [
         variable for variable in OCEAN_VARIABLES for _ in specs.depth_levels
@@ -138,23 +138,18 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
             "signed_errors_bin_edges", (num_rows, channels, config.num_bins + 1), "float32"
         )
         for batch in loader:
-            state, context, timestamp = batch[:3]
+            state, _, timestamp = batch[:3]
             batch_size, steps, _, lat, lon = state.shape
-            target = rearrange(state.to(device, dtype=torch.float32), specs.rearange_protocol)
-            context = rearrange(context.to(device, dtype=torch.float32), specs.rearange_protocol)
-            dates = rearrange(timestamp, "B T D -> (B T) D")
-            forcing = None
-            if has_forcing:
-                forcing = rearrange(
-                    batch[3].to(device, dtype=torch.float32), specs.rearange_protocol
-                )
-                forcing = torch.where(torch.isfinite(forcing), forcing, 0.0)
 
-            finite = torch.isfinite(target)
-            model_input = torch.where(finite, target, 0.0)
-            context = torch.where(torch.isfinite(context), context, 0.0)
-            pred = ae(GAErequest(model_input, dates.to(device), context, forcing)).state
-            mask = finite & support
+            request, target, loss_mask = prepare_batch(
+                batch=batch,
+                device=device,
+                rearange_protocol=specs.rearange_protocol,
+                polar_mask=ae.polar_mask,
+            )
+            pred = ae(request).state
+            mask = loss_mask & positive_weight
+
             error = torch.where(mask, target - pred.float(), 0.0)
             mse = error.square().sum(dim=1) / mask.sum(dim=1)
             physical_error = error.cpu() * standardize.state_std.reshape(-1)
@@ -163,7 +158,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
             )
 
             rows = slice(offset, offset + batch_size)
-            shard["dates"][rows] = dates.numpy()
+            shard["dates"][rows] = timestamp.numpy()
             shard["std_mse"][rows] = mse.reshape(batch_size, steps, channels).cpu().numpy()
             shard["signed_errors_histograms"][rows] = counts.numpy()
             shard["signed_errors_bin_edges"][rows] = edges.numpy()

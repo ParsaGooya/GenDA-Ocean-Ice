@@ -7,10 +7,6 @@ checkpoint: last  # or best
 start_date: null
 end_date: null
 
-# Optional overrides for the dataset spec. Stats must be a NetCDF file or Zarr store.
-state_stats_path: null
-forcing_path: null
-forcing_stats_path: null
 
 batch_size: 1
 num_workers: 7
@@ -30,6 +26,7 @@ bin_ranges:
   uo: [-1, 1]
   vo: [-1, 1]
 multipliers: {}
+get_error_covariance: false
 
 hardware:
   backend: slurm  # or async
