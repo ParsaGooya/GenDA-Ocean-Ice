@@ -8,7 +8,7 @@ start_date: null
 end_date: null
 
 batch_size: 1
-num_chunks: 40
+num_chunks: 10
 
 log_every: 1000
 save_every: 1000
