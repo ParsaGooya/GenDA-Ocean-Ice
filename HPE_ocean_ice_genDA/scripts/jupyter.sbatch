@@ -1,5 +1,6 @@
 #!/bin/bash
-#SBATCH --job-name=jlab               # Job name
+#SBATCH --job-name=jlab # Job name
+#SBATCH --partition=parry              
 #SBATCH --nodes=1
 #SBATCH --gpus=1
 #SBATCH --time=04:00:00               # Time limit hrs:min:sec

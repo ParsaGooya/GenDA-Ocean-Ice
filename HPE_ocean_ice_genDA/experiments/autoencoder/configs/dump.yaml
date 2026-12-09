@@ -1,5 +1,5 @@
 model_path: /lus/scratch/PGooya/experiments/autoencoders/3pl3d01l/2  # /.../id/lap
-dump_name: "glorys-era5.h5"
+dump_name: "glorys-era5-latent-forcing.h5"
 
 checkpoint: best  # or best
 
