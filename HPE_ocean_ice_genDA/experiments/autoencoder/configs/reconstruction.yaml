@@ -19,7 +19,7 @@ bin_ranges:
   siconc: [-1, 1]
   sithick: [-3, 3]
   usi: [-1, 1]
-  vsi: [1, 1]
+  vsi: [-1, 1]
   thetao: [-3, 3]
   so: [-2, 2]
   uo: [-1, 1]
