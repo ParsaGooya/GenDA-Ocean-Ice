@@ -8,8 +8,8 @@ start_date: null
 end_date: null
 
 batch_size: 1
-num_workers: 7
-num_chunks: 20
+num_workers: 0
+num_chunks: 12
 delete_tmp: false  # delete tmp files after completion
 
 # Signed target-minus-prediction errors in source units.
