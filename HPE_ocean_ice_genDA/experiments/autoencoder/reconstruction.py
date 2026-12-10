@@ -179,7 +179,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
             )
 
             rows = slice(offset, offset + batch_size)
-            shard["dates"][rows] = timestamp.numpy()
+            shard["dates"][rows] = timestamp[:, 0].numpy()
             shard["std_mse"][rows] = mse.reshape(batch_size, steps, channels).cpu().numpy()
             shard["signed_errors_histograms"][rows] = counts.numpy()
             shard["signed_errors_bin_edges"][rows] = edges.numpy()
