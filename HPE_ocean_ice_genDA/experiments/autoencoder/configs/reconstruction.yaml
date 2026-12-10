@@ -1,12 +1,11 @@
-model_path: ???  # /path/to/appa2/autoencoders/your_ae/lap
+model_path: /lus/scratch/PGooya/experiments/autoencoders/3pl3d01l/2  # /path/to/appa2/autoencoders/your_ae/lap
 id: valid
 
-checkpoint: last  # or best
+checkpoint: best  # or best
 
 # Unset endpoints default to the dataset's test split.
 start_date: null
 end_date: null
-
 
 batch_size: 1
 num_workers: 7
@@ -16,17 +15,16 @@ delete_tmp: false  # delete tmp files after completion
 # Signed target-minus-prediction errors in source units.
 num_bins: 200
 bin_ranges:
-  zos: [-1, 1]
+  zos: [-5, 5]
   siconc: [-1, 1]
   sithick: [-3, 3]
-  usi: [-0.5, 0.5]
-  vsi: [-0.5, 0.5]
-  thetao: [-5, 5]
-  so: [-5, 5]
+  usi: [-1, 1]
+  vsi: [1, 1]
+  thetao: [-3, 3]
+  so: [-2, 2]
   uo: [-1, 1]
   vo: [-1, 1]
 multipliers: {}
-get_error_covariance: false
 
 hardware:
   backend: slurm  # or async

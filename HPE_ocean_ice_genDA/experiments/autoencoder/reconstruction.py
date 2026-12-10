@@ -46,6 +46,7 @@ from appa2.data.const import (
     OCEAN_VARIABLES,
     STATE_VARIABLES,
     SURFACE_VARIABLES,
+    ICE_VARIABLES
 )
 from appa2.data.data_config import get_dataset_specs
 from appa2.data.dataloaders import get_dataloader, prepare_batch
@@ -76,7 +77,6 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
     ae = load_auto_encoder(model_path, model_name="model", device=device).to(device).eval()
     has_forcing = train_config.ae.get("forcing_grid") is not None
     forcing_variables = ATM_FORCING_VARIABLES if has_forcing else []
-    get_error_cov = config.get("calculate_error_cov", False)
 
     standardize = StandardizeTransform(
         config.get("state_stats_path") or specs.path_stat_state,
@@ -140,6 +140,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
         for batch in loader:
             state, _, timestamp = batch[:3]
             batch_size, steps, _, lat, lon = state.shape
+            del state
 
             request, target, loss_mask = prepare_batch(
                 batch=batch,
@@ -147,7 +148,14 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
                 rearange_protocol=specs.rearange_protocol,
                 polar_mask=ae.polar_mask,
             )
-            pred = ae(request).state
+            output = ae(request)
+            pred = output.state
+            ice_mask = output.ice_presence_logits > 0.0
+            for channel, name in enumerate(channel_names):
+                if name in ICE_VARIABLES:
+                    pred[:, :, channel] *= ice_mask
+
+            del output, ice_mask
             mask = loss_mask & positive_weight
 
             error = torch.where(mask, target - pred.float(), 0.0)
@@ -163,10 +171,15 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
             shard["signed_errors_histograms"][rows] = counts.numpy()
             shard["signed_errors_bin_edges"][rows] = edges.numpy()
             if sample_path is not None and offset == 0:
-                pred_grid = rearrange(pred, "(B T) (Y X) C -> B T C Y X",
-                                      B=batch_size, T=steps, Y=lat, X=lon)
+                pred_masked = torch.where(loss_mask, pred, float("nan"))
+                gt = torch.where(loss_mask, target, float("nan"))
+                pred_grid = rearrange(pred_masked, specs.rearange_protocol_inverse,
+                                      B=batch_size, T=steps, Lat=lat, Lon=lon)
+                gt_grid = rearrange(gt, specs.rearange_protocol_inverse,
+                                     B=batch_size, T=steps, Lat=lat, Lon=lon)
+
                 with h5py.File(sample_path, "w") as sample:
-                    sample["gt"] = state[0].numpy()
+                    sample["gt"] = gt_grid[0].cpu().numpy()
                     sample["pred"] = pred_grid[0].cpu().numpy()
                     sample["dates"] = timestamp[0].numpy()
             offset += batch_size
@@ -207,8 +220,46 @@ def merge_errors(config, intervals, tmp_dir, output_path):
                         merged[key][offset + start : offset + stop] = shard[key][start:stop]
             offset += rows
 
-    shutil.copy2(tmp_dir / "sample.h5", output_path / "sample.h5")
+    # shutil.copy2(tmp_dir / "sample.h5", output_path / "sample.h5")
     partial.replace(output_path / "errors.h5")
+    if config.delete_tmp:
+        shutil.rmtree(tmp_dir)
+
+
+def merge_samples(config, intervals, tmp_dir, output_path):
+    """Validate the daily shards and publish the merged samples."""
+    layouts = {}
+    row_counts = []
+    for rank, (start, end) in enumerate(intervals):
+        days = np.arange(
+            np.datetime64(start, "D"), np.datetime64(end, "D") + np.timedelta64(1, "D")
+        )
+        expected = torch.stack([get_date_features(day) for day in days]).numpy()
+        with h5py.File(tmp_dir / f"samples_{rank}.h5", "r") as shard:
+            if not np.array_equal(shard["dates"][:], expected):
+                raise ValueError(f"Shard {rank} dates do not match {start} through {end}.")
+            for key in ("gt", "pred"):
+                field = shard[key]
+                layout = (field.shape[1:], field.dtype)
+                if field.shape[0] != len(days) or layout != layouts.setdefault(key, layout):
+                    raise ValueError(f"Shard {rank} has an unexpected layout for {key}.")
+        row_counts.append(len(days))
+
+    partial = output_path / "samples.h5.partial"
+    with h5py.File(partial, "w") as merged:
+        for key, (shape, dtype) in layouts.items():
+            merged.create_dataset(key, (sum(row_counts), *shape), dtype=dtype)
+        offset = 0
+        for rank, rows in enumerate(row_counts):
+            with h5py.File(tmp_dir / f"samples_{rank}.h5", "r") as shard:
+                for start in range(0, rows, config.batch_size):
+                    stop = min(start + config.batch_size, rows)
+                    for key in layouts:
+                        merged[key][offset + start : offset + stop] = shard[key][start:stop]
+            offset += rows
+
+    shutil.copy2(tmp_dir / "sample.h5", output_path / "sample.h5")
+
     if config.delete_tmp:
         shutil.rmtree(tmp_dir)
 
@@ -219,6 +270,7 @@ def run_reconstruction(config):
     specs = get_dataset_specs(train_config.grids.main)
     # The third dataset-spec range currently serves qualitative validation.
     test_start, test_end = GLORYS_DATASET_DATES_TEST
+
     intervals = split_daily_interval(
         config.num_chunks, config.start_date or test_start, config.end_date or test_end
     )
@@ -236,7 +288,7 @@ def run_reconstruction(config):
     def compute(rank: int):
         evaluate_chunk(
             config, train_config, specs, archived_model, intervals[rank],
-            tmp_dir / f"{rank}.h5", tmp_dir / "sample.h5" if rank == 0 else None,
+            tmp_dir / f"{rank}.h5", tmp_dir / f"sample_{rank}.h5",# if rank == 0 else None,
         )
 
     @after(compute)
@@ -251,5 +303,5 @@ def run_reconstruction(config):
 
 
 if __name__ == "__main__":
-    config_path = Path(__file__).with_name("configs") / "reconstruction.yaml"
+    config_path = Path("/home/users/e45119/GenDA/HPE_ocean_ice_genDA/experiments/autoencoder/configs/reconstruction.yaml")
     run_reconstruction(compose(config_path, overrides=sys.argv[1:]))

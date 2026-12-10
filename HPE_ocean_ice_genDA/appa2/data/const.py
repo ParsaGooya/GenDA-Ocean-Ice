@@ -102,6 +102,13 @@ SURFACE_VARIABLES = [
     # "mlotst",
 ]
 
+ICE_VARIABLES = [
+    "siconc",
+    "sithick",
+    "usi",
+    "vsi",
+]
+
 ATM_FORCING_VARIABLES = [
     "t2m",
     "q2m",
