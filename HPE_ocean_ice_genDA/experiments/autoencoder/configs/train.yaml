@@ -17,7 +17,7 @@ train:
   batch_element_per_gpu: 2
   # Effective batch size for one optimizer step
   batch_size_per_step: 32
-  num_workers: 0
+  num_workers: 1
   # Batches prefetched per worker. Null uses the PyTorch default.
   prefetch_factor: 2
   precision: float32
@@ -40,7 +40,7 @@ valid:
 loss:
   error: mse
   open_covered_sic_weight_ratio: null  # null keeps per-cell reduction; 1 gives both regions equal weight.
-  ice_presence_weight: 1.0  # Multiplier for the auxiliary ice-presence BCE.
+  ice_presence_weight: 0.33  # Multiplier for the auxiliary ice-presence BCE.
   ice_presence_threshold: 0.0  # In the source concentration units, before standardization.
   latitude_weighting: true
   level_weighting: false
