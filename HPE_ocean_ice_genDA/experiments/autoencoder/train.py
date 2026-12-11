@@ -437,8 +437,10 @@ def train(
                     output.state, target, loss_mask,
                     ice_presence_logits=output.ice_presence_logits,
                 )
+                loss = loss_output.total
                 latent_sparsity_loss = cfg.loss.l2_weight * (output.latent**2).mean()
-                loss = loss_output.total + latent_sparsity_loss
+                if cfg.loss.l2_weight > 0:
+                    loss = loss + latent_sparsity_loss
 
             # Backward
             if acc_step + 1 == grad_acc_steps:
