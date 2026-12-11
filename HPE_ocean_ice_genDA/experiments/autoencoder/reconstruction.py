@@ -144,6 +144,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
     with h5py.File(shard_path, "w") as shard:
         shard.create_dataset("dates", (num_rows, 4), "int32")
         shard.create_dataset("std_mse", (num_rows, 1, channels), "float32")
+        shard.create_dataset("valid_count", (num_rows, channels), "int64")
         shard.create_dataset(
             "signed_errors_histograms", (num_rows, channels, config.num_bins), "float32"
         )
@@ -172,7 +173,8 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
             mask = loss_mask & positive_weight
 
             error = torch.where(mask, target - pred.float(), 0.0)
-            mse = error.square().sum(dim=1) / mask.sum(dim=1)
+            valid_count = mask.sum(dim=1)
+            mse = error.square().sum(dim=1) / valid_count
             physical_error = error.cpu() * state_std
             counts, edges = signed_error_histograms(
                 physical_error, mask.cpu(), bin_ranges, multipliers, config.num_bins
@@ -181,6 +183,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
             rows = slice(offset, offset + batch_size)
             shard["dates"][rows] = timestamp[:, 0].numpy()
             shard["std_mse"][rows] = mse.reshape(batch_size, steps, channels).cpu().numpy()
+            shard["valid_count"][rows] = valid_count.cpu().numpy()
             shard["signed_errors_histograms"][rows] = counts.numpy()
             shard["signed_errors_bin_edges"][rows] = edges.numpy()
             if has_ice_head:
@@ -188,7 +191,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
                 ice_pred = torch.where(ice_present, pred[..., ice_indices].float(), ice_zero)
                 ice_mask = mask[..., ice_indices]
                 ice_error = torch.where(ice_mask, target[..., ice_indices] - ice_pred, 0.0)
-                ice_mse = ice_error.square().sum(dim=1) / ice_mask.sum(dim=1)
+                ice_mse = ice_error.square().sum(dim=1) / valid_count[..., ice_indices]
                 ice_counts, _ = signed_error_histograms(
                     ice_error.cpu() * ice_std, ice_mask.cpu(), ice_bin_ranges,
                     ice_multipliers, config.num_bins,
@@ -228,7 +231,7 @@ def merge_errors(config, intervals, tmp_dir, output_path):
     """Validate the daily shards and publish the merged errors."""
     layouts = {}
     row_counts = []
-    keys = ("dates", "std_mse", "signed_errors_histograms", "signed_errors_bin_edges")
+    keys = ("dates", "std_mse", "valid_count", "signed_errors_histograms", "signed_errors_bin_edges")
     ice_channel_names = None
     for rank, (start, end) in enumerate(intervals):
         days = np.arange(
