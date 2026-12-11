@@ -11,8 +11,9 @@ keeping the original standardized target for scoring.
 
 For each day and channel, the worker computes standardized mean squared error
 and a histogram of signed target-minus-prediction errors in physical units.
-Both metrics use finite target cells inside the model domain with positive
-training mask. A channel with no valid cells has NaN mean squared
+Both metrics use finite targets at wet, positive-weight cells inside the
+model domain. Missing ice velocities are set to physical zero where the
+target ice concentration is zero. A channel with no valid cells has NaN mean squared
 error. Each worker saves a dated target and prediction pair in standardized
 units. Checkpoints with an ice-presence head also produce ice-only metrics
 and sample predictions with physical zeros at predicted open-water cells.
@@ -118,10 +119,11 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
         depth_variable_weights=loss.get("depth_variable_weights"),
         wet_mask_path=specs.wet_mask_path,
         levels=specs.depth_levels,
+        depth_dim_name=specs.depth_dim_name,
         level_weighting_method=loss.get("level_weighting_method", "grid_size"),
         decay_scale=loss.get("decay_scale"),
     )
-    positive_weight = (weights.T > 0).to(device)
+    static_mask = ae.polar_mask[None, :, None] & (weights.T > 0).to(device)
     del weights
     channel_names = SURFACE_VARIABLES + [
         variable for variable in OCEAN_VARIABLES for _ in specs.depth_levels
@@ -131,10 +133,13 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
     state_std = standardize.state_std.reshape(-1)
     has_ice_head = ae.ice_presence_head is not None
     ice_indices = [channel_names.index(name) for name in ICE_VARIABLES]
+    state_zero = (-standardize.state_mean.reshape(-1) / state_std).to(device)
+    concentration_index = channel_names.index("siconc")
+    velocity_indices = [channel_names.index(name) for name in ("usi", "vsi")]
+    velocity_zero = state_zero[velocity_indices]
     if has_ice_head:
         ice_std = state_std[ice_indices]
-        # Express physical zero in the same standardized units as the decoder.
-        ice_zero = (-standardize.state_mean.reshape(-1)[ice_indices] / ice_std).to(device)
+        ice_zero = state_zero[ice_indices]
         ice_bin_ranges = [bin_ranges[i] for i in ice_indices]
         ice_multipliers = [multipliers[i] for i in ice_indices]
         ice_channel_names = np.asarray(ICE_VARIABLES, dtype="S")
@@ -170,10 +175,12 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
             )
             output = ae(request)
             pred = output.state
-            mask = ae.polar_mask[None, :, None] & positive_weight
-            target[..., ice_indices] = torch.where(
-                ~target[..., ice_indices].isnan(), target[..., ice_indices], ice_zero
+            open_water = target[..., concentration_index] == state_zero[concentration_index]
+            velocity_target = target[..., velocity_indices]
+            target[..., velocity_indices] = torch.where(
+                open_water[..., None] & velocity_target.isnan(), velocity_zero, velocity_target
             )
+            mask = static_mask & torch.isfinite(target)
 
             error = torch.where(mask, target - pred.float(), 0.0)
             valid_count = mask.sum(dim=1)
@@ -203,7 +210,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
                 shard[ICE_METRIC_KEYS[1]][rows] = ice_counts.numpy()
             del output
             if sample_path is not None and offset == 0:
-                pred_masked = torch.where(mask, pred, float("nan"))
+                pred_masked = torch.where(static_mask, pred, float("nan"))
                 gt = torch.where(mask, target, float("nan"))
                 pred_grid = rearrange(pred_masked, specs.rearange_protocol_inverse,
                                       B=batch_size, T=steps, Lat=lat, Lon=lon)
@@ -216,7 +223,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
                     sample["dates"] = timestamp[0].numpy()
                     if has_ice_head:
                         ice_pred_masked = torch.where(
-                            mask[..., ice_indices], ice_pred, float("nan")
+                            static_mask[..., ice_indices], ice_pred, float("nan")
                         )
                         ice_pred_grid = rearrange(
                             ice_pred_masked, specs.rearange_protocol_inverse,
