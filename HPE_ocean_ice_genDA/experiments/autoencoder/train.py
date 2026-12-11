@@ -42,7 +42,6 @@ from appa2.save import safe_load, safe_save, select_ae_architecture
 from appa2.data.data_config import get_dataset_specs
 cloudpickle.register_pickle_by_value(appa2)
 
-
 def log_snapshots_plots(
     logs: dict,
     snapshots: torch.Tensor,
@@ -441,12 +440,16 @@ def train(
                 latent_sparsity_loss = cfg.loss.l2_weight * (output.latent**2).mean()
                 if cfg.loss.l2_weight > 0:
                     loss = loss + latent_sparsity_loss
-
+            # if not torch.isfinite(loss.detach()).item():
+            #     print(f"rank={rank} step={step} microbatch={acc_step} loss={loss.item()}", flush=True)
             # Backward
             if acc_step + 1 == grad_acc_steps:
                 # Only synchronize the last step
                 scaler.scale(loss / grad_acc_steps).backward()
                 grad = safe_gd_step(optimizer, grad_clip=cfg.optim.grad_clip, scaler=scaler)
+                # print(
+                # f"[rank={rank} step={step}] after update attempt: grad_norm={grad.item()}",
+                # flush=True)
                 grads.append(grad)
             else:
                 with ae.no_sync():
