@@ -11,13 +11,16 @@ from appa2.config import (
     PATH_GLORYS_STAT_FORCING,
     PATH_GLORYS_STAT_STATE,
     PATH_GLORYS_CONTEXT,
+    PATH_GLORYS_25_WET_MASK
 )
-from appa2.grid import SUPPORTED_GRIDS
+from appa2.grid import SUPPORTED_GRIDS, STRUCTURED_GRIDS
 from appa2.data.datasets import GlorysDataset, NetCDFSource
 from typing import Optional
 import dataclasses
 
 from torch import Tensor
+import xarray as xr
+
 
 @dataclasses.dataclass
 class dataset_config:
@@ -32,7 +35,7 @@ class dataset_config:
     depth_path: Optional[NetCDFSource] = None
     forcing_path: Optional[NetCDFSource] = None
     context_path: Optional[NetCDFSource] = None
-    bathymetry_path: Optional[NetCDFSource] = None
+    wet_mask_path: Optional[NetCDFSource] = None
     path_stat_state:  Optional[NetCDFSource] = None
     path_stat_forcing:  Optional[NetCDFSource] = None
     depth_dim_name: Optional[str] = 'depth'
@@ -49,16 +52,12 @@ class dataset_config:
                     "at least one of surface_path or depth_path "
                     "must be supplied."
                 )
-        if self.bathymetry_path is not None:
-            raise NotImplementedError
-            # self.bathymetry_mask = torch.load()
-        else:
-            self.bathymetry_mask = None
 
-        if self.grid in ["glorys_25", "era5"]:
+        if self.grid in STRUCTURED_GRIDS:
             self.dataset = GlorysDataset
         else:
             self.dataset = None
+
 
 def get_dataset_specs(starting_grid: SUPPORTED_GRIDS):
 
@@ -75,7 +74,7 @@ def get_dataset_specs(starting_grid: SUPPORTED_GRIDS):
             depth_levels= GLORYS_DEPTH_LEVELS,
             rearange_protocol= "B T Z Lat Lon -> (B T) (Lat Lon) Z",
             rearange_protocol_inverse= "(B T) (Lat Lon) Z -> B T Z Lat Lon",
-            # bathymetry_path=PATH_GLORYS_BATHYMETRY,
+            wet_mask_path=PATH_GLORYS_25_WET_MASK,
             forcing_path = PATH_GLORYS_FORING,
             context_path = PATH_GLORYS_CONTEXT,
             path_stat_state = PATH_GLORYS_STAT_STATE,

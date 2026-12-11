@@ -10,6 +10,7 @@ from torch import Tensor, nn
 from appa2.data.const import GLORYS_DEPTH_LEVELS
 from appa2.data.transforms import StandardizeTransform
 from appa2.grid import SUPPORTED_GRIDS, create_original_grid
+from appa2.data.datasets import NetCDFSource
 
 
 class AELossOutput(NamedTuple):
@@ -55,10 +56,12 @@ def get_weights(
     depth_variables: Sequence[str],
     area_per_grid: Optional[Tensor] = None,
     level_weighting: bool = False,
-    bathymetry_mask: Optional[Tensor] = None,
+    wet_mask_path: Optional[NetCDFSource] = None,
+    wet_mask_name: Optional[str] = "mask",
     surface_variable_weights: Optional[Sequence[float]] = None,
     depth_variable_weights: Optional[Sequence[float]] = None,
     levels: Optional[Sequence[float]] = GLORYS_DEPTH_LEVELS,
+    depth_dim_name: Optional[str] = 'depth',
     level_weighting_method: Literal['grid_size', 'exponential_decay'] = 'grid_size',
     decay_scale: Optional[float] = None,
 ) -> Tensor:
@@ -77,7 +80,7 @@ def get_weights(
     exponential_decay uses exp(-depth / decay_scale), requiring a finite positive scale in metres.
     Disabled level weighting uses ones. Surface level factors are always one.
 
-    bathymetry_mask is Boolean (len(levels), N), True for valid wet cells.
+    wet_mask_path is path to Boolean (levels, lat, lon), True for valid wet cells.
     It is repeated for each depth variable; the shallowest-level mask is used
     for surface variables. Without depth centres, a surface-only mask is (1, N).
     Areas, variable weights and vertical factors are multiplied without global
@@ -125,13 +128,18 @@ def get_weights(
         raise ValueError("area_per_grid must be finite, nonnegative and shaped (N,).")
     channel_weights = torch.cat([surface, (depth[:, None] * vertical[None, :]).flatten()])
     weights = channel_weights[:, None] * areas[None, :]
-    if bathymetry_mask is not None:
+    if wet_mask_path is not None:
         expected = (len(z) if len(z) else 1, n)
-        if bathymetry_mask.dtype != torch.bool or bathymetry_mask.shape != expected:
-            raise ValueError(f"bathymetry_mask must be Boolean with shape {expected}; True means wet.")
-        wet = bathymetry_mask.to(device)
-        surface_wet = wet[z.argmin() if len(z) else 0].expand(ns, n)
-        depth_wet = wet.repeat(nd, 1) if nd else wet.new_empty((0, n))
+        with xr.open_dataset(wet_mask_path) as ds:
+            if levels is None:
+                wet_mask = ds[wet_mask_name].sel(**{depth_dim_name:levels})
+            wet_mask = wet_mask.reshape(*expected)
+        
+        if wet_mask.dtype != torch.bool or wet_mask.shape != expected:
+            raise ValueError(f"wet_mask must be Boolean with shape {expected}; True means wet.")
+        wet_mask = wet_mask.to(device)
+        surface_wet = wet_mask[z.argmin() if len(z) else 0].expand(ns, n)
+        depth_wet = wet_mask.repeat(nd, 1) if nd else wet_mask.new_empty((0, n))
         weights = weights * torch.cat([surface_wet, depth_wet])
     return weights
 

@@ -21,4 +21,5 @@ PATH_GLORYS_CONTEXT = DATA / "glorys/static_25"
 PATH_GLORYS_STAT_FORCING = DATA / "glorys" / "stats" / "state_forcing_stats.nc"
 PATH_GLORYS_STAT_STATE = DATA / "glorys" / "stats" / "state_forcing_stats.nc"
 
-PATH_GLORYS_BATHYMETRY = DATA / "glorys_daily" / "bathymetry_glorys.nc"
+PATH_GLORYS_WET_MASK = DATA / "glorys" / "static" / "glorys_bathymetry_mask.nc"
+PATH_GLORYS_25_WET_MASK = DATA / "glorys" / "static_25" / "glorys_mask_3D.nc"

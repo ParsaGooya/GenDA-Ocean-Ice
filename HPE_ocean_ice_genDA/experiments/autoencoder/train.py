@@ -350,7 +350,7 @@ def train(
                           level_weighting=cfg.loss.level_weighting,
                           surface_variable_weights=cfg.loss.get("surface_variable_weights", None),
                           depth_variable_weights=cfg.loss.get("depth_variable_weights", None),
-                          bathymetry_mask=data_configs.bathymetry_mask,
+                          wet_mask_path=None, #data_configs.wet_mask_path,
                           levels = data_configs.depth_levels,
                           level_weighting_method=cfg.loss.get("level_weighting_method", "grid_size"),
                           decay_scale=cfg.loss.get("decay_scale", None))
