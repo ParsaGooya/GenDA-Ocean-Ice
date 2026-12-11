@@ -2,15 +2,15 @@
 
 import math
 from pathlib import Path
-from typing import Literal, NamedTuple, Optional, Sequence
+from typing import Literal, NamedTuple, Optional, Sequence, get_args
 
 import torch
+import xarray as xr
 from torch import Tensor, nn
 
 from appa2.data.const import GLORYS_DEPTH_LEVELS
 from appa2.data.transforms import StandardizeTransform
-from appa2.grid import SUPPORTED_GRIDS, create_original_grid
-from appa2.data.datasets import NetCDFSource
+from appa2.grid import SUPPORTED_GRIDS, STRUCTURED_GRIDS, create_original_grid
 
 
 class AELossOutput(NamedTuple):
@@ -56,8 +56,8 @@ def get_weights(
     depth_variables: Sequence[str],
     area_per_grid: Optional[Tensor] = None,
     level_weighting: bool = False,
-    wet_mask_path: Optional[NetCDFSource] = None,
-    wet_mask_name: Optional[str] = "mask",
+    wet_mask_path: Optional[str | Path] = None,
+    wet_mask_name: str = "mask",
     surface_variable_weights: Optional[Sequence[float]] = None,
     depth_variable_weights: Optional[Sequence[float]] = None,
     levels: Optional[Sequence[float]] = GLORYS_DEPTH_LEVELS,
@@ -80,9 +80,9 @@ def get_weights(
     exponential_decay uses exp(-depth / decay_scale), requiring a finite positive scale in metres.
     Disabled level weighting uses ones. Surface level factors are always one.
 
-    wet_mask_path is path to Boolean (levels, lat, lon), True for valid wet cells.
-    It is repeated for each depth variable; the shallowest-level mask is used
-    for surface variables. Without depth centres, a surface-only mask is (1, N).
+    wet_mask_path points to a NetCDF mask with 1 for wet cells and 0 for dry
+    cells. Missing values are treated as dry. The mask is repeated for each
+    depth variable, and surface variables use the shallowest selected level.
     Areas, variable weights and vertical factors are multiplied without global
     normalization; AELoss normalizes over included weights at runtime.
     """
@@ -129,16 +129,39 @@ def get_weights(
     channel_weights = torch.cat([surface, (depth[:, None] * vertical[None, :]).flatten()])
     weights = channel_weights[:, None] * areas[None, :]
     if wet_mask_path is not None:
-        expected = (len(z) if len(z) else 1, n)
-        with xr.open_dataset(wet_mask_path) as ds:
-            if levels is None:
-                wet_mask = ds[wet_mask_name].sel(**{depth_dim_name:levels})
-            wet_mask = wet_mask.reshape(*expected)
+        if grid in get_args(STRUCTURED_GRIDS):
+            horizontal_dims = ("latitude", "longitude")
+        else:
+            raise NotImplementedError()
         
-        if wet_mask.dtype != torch.bool or wet_mask.shape != expected:
-            raise ValueError(f"wet_mask must be Boolean with shape {expected}; True means wet.")
-        wet_mask = wet_mask.to(device)
-        surface_wet = wet_mask[z.argmin() if len(z) else 0].expand(ns, n)
+        with xr.open_dataset(wet_mask_path) as ds:
+            field = ds[wet_mask_name]
+            if depth_dim_name in field.dims:
+                if depth_dim_name not in field.indexes:
+                    raise ValueError("Wet mask must have a depth coordinate.")
+                if len(z):
+                    field = field.sel({depth_dim_name: list(levels)})
+                else:
+                    field = field.sortby(depth_dim_name).isel({depth_dim_name: 0})
+            elif nd:
+                raise ValueError("Depth variables require a wet mask with a depth dimension.")
+
+            dims = (depth_dim_name, *horizontal_dims) if depth_dim_name in field.dims else horizontal_dims
+            if set(field.dims) != set(dims) or any(dim not in field.indexes for dim in horizontal_dims):
+                raise ValueError("Wet mask must have latitude and longitude coordinates and an optional depth dimension.")
+            mask_coords = torch.cartesian_prod(
+                *(torch.tensor(field[dim].values, dtype=coords.dtype, device=device)
+                  for dim in horizontal_dims)
+            )
+            if not torch.equal(mask_coords, coords):
+                raise ValueError("Wet mask latitude and longitude coordinates must match the model grid in order.")
+            field = field.transpose(*dims).load()
+            if not bool((field.isnull() | field.isin([0, 1])).all()):
+                raise ValueError("Wet mask values must be 0, 1, or missing.")
+            wet_mask = torch.as_tensor((field == 1).values, device=device).reshape(-1, n)
+
+        surface_index = z.argmin() if len(z) and wet_mask.shape[0] > 1 else 0
+        surface_wet = wet_mask[surface_index].expand(ns, n)
         depth_wet = wet_mask.repeat(nd, 1) if nd else wet_mask.new_empty((0, n))
         weights = weights * torch.cat([surface_wet, depth_wet])
     return weights

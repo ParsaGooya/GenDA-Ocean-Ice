@@ -15,11 +15,10 @@ from appa2.config import (
 )
 from appa2.grid import SUPPORTED_GRIDS, STRUCTURED_GRIDS
 from appa2.data.datasets import GlorysDataset, NetCDFSource
-from typing import Optional
+from typing import Optional, get_args
 import dataclasses
 
 from torch import Tensor
-import xarray as xr
 
 
 @dataclasses.dataclass
@@ -53,7 +52,7 @@ class dataset_config:
                     "must be supplied."
                 )
 
-        if self.grid in STRUCTURED_GRIDS:
+        if self.grid in get_args(STRUCTURED_GRIDS):
             self.dataset = GlorysDataset
         else:
             self.dataset = None
