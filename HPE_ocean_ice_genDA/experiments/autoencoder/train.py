@@ -437,7 +437,8 @@ def train(
                     output.state, target, loss_mask,
                     ice_presence_logits=output.ice_presence_logits,
                 )
-                loss = loss_output.total + cfg.loss.l2_weight * (output.latent**2).mean()
+                latent_sparsity_loss = cfg.loss.l2_weight * (output.latent**2).mean()
+                loss = loss_output.total + latent_sparsity_loss
 
             # Backward
             if acc_step + 1 == grad_acc_steps:
@@ -449,9 +450,14 @@ def train(
                 with ae.no_sync():
                     scaler.scale(loss / grad_acc_steps).backward()
 
-            losses.append(torch.stack((loss.detach(), loss_output.ice_bce.detach())))
+            losses.append(torch.stack((
+                loss.detach(),
+                loss_output.ice_bce.detach(),
+                loss_output.reconstruction.detach(),
+                latent_sparsity_loss.detach(),
+            )))
 
-            del batch, input, target, loss_mask, output, loss_output, loss
+            del batch, input, target, loss_mask, output, loss_output, loss, latent_sparsity_loss
 
         # LR scheduler
         scheduler.step()
@@ -482,10 +488,15 @@ def train(
             dist.gather(grads, grads_list, dst=0)
 
             if rank == 0:
-                losses, ice_bce = torch.cat(losses_list).cpu().unbind(dim=1)
+                losses, ice_bce, rmse_loss, latent_sparsity_loss = torch.cat(losses_list).cpu().unbind(dim=1)
                 grads = torch.cat(grads_list).cpu()
                 logs["train/losses/mean"] = losses.mean().item()
                 logs["train/losses/std"] = losses.std(unbiased=False).item()
+                logs["train/rmse_loss/mean"] = rmse_loss.mean().item()
+                logs["train/rmse_loss/std"] = rmse_loss.std(unbiased=False).item()
+                logs["train/latent_sparsity_loss/mean"] = latent_sparsity_loss.mean().item()
+                logs["train/latent_sparsity_loss/std"] = latent_sparsity_loss.std(unbiased=False).item()
+                del rmse_loss, latent_sparsity_loss
                 if predict_ice_presence:
                     logs["train/ice_bce/mean"] = ice_bce.mean().item()
                     logs["train/ice_bce/std"] = ice_bce.std(unbiased=False).item()
