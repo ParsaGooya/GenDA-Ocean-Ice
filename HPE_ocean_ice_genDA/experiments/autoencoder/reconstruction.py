@@ -116,7 +116,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
         level_weighting=loss.level_weighting,
         surface_variable_weights=loss.get("surface_variable_weights"),
         depth_variable_weights=loss.get("depth_variable_weights"),
-        bathymetry_mask=specs.bathymetry_mask,
+        wet_mask_path=specs.wet_mask_path,
         levels=specs.depth_levels,
         level_weighting_method=loss.get("level_weighting_method", "grid_size"),
         decay_scale=loss.get("decay_scale"),
@@ -130,8 +130,8 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
     multipliers = [config.multipliers.get(name, 1.0) for name in channel_names]
     state_std = standardize.state_std.reshape(-1)
     has_ice_head = ae.ice_presence_head is not None
+    ice_indices = [channel_names.index(name) for name in ICE_VARIABLES]
     if has_ice_head:
-        ice_indices = [channel_names.index(name) for name in ICE_VARIABLES]
         ice_std = state_std[ice_indices]
         # Express physical zero in the same standardized units as the decoder.
         ice_zero = (-standardize.state_mean.reshape(-1)[ice_indices] / ice_std).to(device)
@@ -162,7 +162,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
             batch_size, steps, _, lat, lon = state.shape
             del state
 
-            request, target, loss_mask = prepare_batch(
+            request, target, _ = prepare_batch(
                 batch=batch,
                 device=device,
                 rearange_protocol=specs.rearange_protocol,
@@ -170,7 +170,10 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
             )
             output = ae(request)
             pred = output.state
-            mask = loss_mask & positive_weight
+            mask = ae.polar_mask[None, :, None] & positive_weight
+            target[..., ice_indices] = torch.where(
+                ~target[..., ice_indices].isnan(), target[..., ice_indices], ice_zero
+            )
 
             error = torch.where(mask, target - pred.float(), 0.0)
             valid_count = mask.sum(dim=1)
@@ -200,8 +203,8 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
                 shard[ICE_METRIC_KEYS[1]][rows] = ice_counts.numpy()
             del output
             if sample_path is not None and offset == 0:
-                pred_masked = torch.where(loss_mask, pred, float("nan"))
-                gt = torch.where(loss_mask, target, float("nan"))
+                pred_masked = torch.where(mask, pred, float("nan"))
+                gt = torch.where(mask, target, float("nan"))
                 pred_grid = rearrange(pred_masked, specs.rearange_protocol_inverse,
                                       B=batch_size, T=steps, Lat=lat, Lon=lon)
                 gt_grid = rearrange(gt, specs.rearange_protocol_inverse,
@@ -213,7 +216,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
                     sample["dates"] = timestamp[0].numpy()
                     if has_ice_head:
                         ice_pred_masked = torch.where(
-                            loss_mask[..., ice_indices], ice_pred, float("nan")
+                            mask[..., ice_indices], ice_pred, float("nan")
                         )
                         ice_pred_grid = rearrange(
                             ice_pred_masked, specs.rearange_protocol_inverse,
