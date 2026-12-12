@@ -369,5 +369,6 @@ def run_reconstruction(config):
 
 
 if __name__ == "__main__":
-    config_path = Path("/home/users/e45119/GenDA/HPE_ocean_ice_genDA/experiments/autoencoder/configs/reconstruction.yaml")
+    # config_path = Path("/home/users/e45119/GenDA/HPE_ocean_ice_genDA/experiments/autoencoder/configs/reconstruction.yaml")
+    config_path = Path(__file__).with_name("configs") / "reconstruction.yaml"
     run_reconstruction(compose(config_path, overrides=sys.argv[1:]))

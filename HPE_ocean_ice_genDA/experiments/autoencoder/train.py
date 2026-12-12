@@ -20,6 +20,7 @@ from omegaconf import DictConfig, OmegaConf, open_dict
 
 import torch
 import appa2
+from pathlib import Path
 
 from appa2.config import PATH_AE
 from appa2.config.hydra import compose
@@ -781,7 +782,8 @@ if __name__ == "__main__":
 
         args.overrides = [f"++forked_from={args.fork}"] + args.overrides
     else:
-        config_path = "/home/users/e45119/GenDA/HPE_ocean_ice_genDA/experiments/autoencoder/configs/train.yaml"
+        # config_path = "/home/users/e45119/GenDA/HPE_ocean_ice_genDA/experiments/autoencoder/configs/train.yaml"
+        config_path = Path(__file__).with_name("configs") / "train.yaml"
         runid = wandb.util.generate_id()
 
     cfg = compose(

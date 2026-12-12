@@ -288,7 +288,8 @@ def dump_to_latent(config):
 
 
 if __name__ == "__main__":
-    config_path = "/home/users/e45119/GenDA/HPE_ocean_ice_genDA/experiments/autoencoder/configs/dump.yaml"
+    # config_path = "/home/users/e45119/GenDA/HPE_ocean_ice_genDA/experiments/autoencoder/configs/dump.yaml"
+    config_path = Path(__file__).with_name("configs") / "dump.yaml"
     config = compose(config_path, overrides=sys.argv[1:])
     OmegaConf.set_readonly(config, False)
     OmegaConf.set_struct(config, False)
