@@ -10,6 +10,7 @@ import time
 import torch
 import wandb
 
+from contextlib import ExitStack
 from dawgz import after, job, schedule
 from datetime import date, timedelta
 from omegaconf import OmegaConf
@@ -58,6 +59,17 @@ def dump_to_latent(config):
 
     has_forcing = train_config.grids.get("forcing", None) is not None
     FORCING_VARIABLES = ATM_FORCING_VARIABLES if has_forcing else []
+
+    dump_paths = {"latents": output_path / config.dump_name}
+    if has_forcing:
+        dump_paths["forcings"] = output_path / config.forcing_dump_name
+    partial_paths = {
+        key: path.with_name(path.name + ".partial")
+        for key, path in dump_paths.items()
+    }
+    all_paths = (*dump_paths.values(), *partial_paths.values())
+    if len({path.resolve() for path in all_paths}) != len(all_paths):
+        raise ValueError("Latent and forcing dumps must use distinct output and partial paths.")
 
     train_start, train_end = data_configs.time_splits[0]
     if start_date is None:
@@ -237,23 +249,30 @@ def dump_to_latent(config):
                     )
                 shard_rows.append(shard["latents"].shape[0])
 
-        final_path = output_path / config.dump_name
-        partial_path = final_path.with_name(final_path.name + ".partial")
         total_rows = sum(shard_rows)
-        with h5py.File(partial_path, "w") as merged:
-            for key, dtype in fields.items():
-                merged.create_dataset(key, (total_rows, *sample_shapes[key]), dtype=dtype)
+        with ExitStack() as stack:
+            merged_files = {
+                key: stack.enter_context(h5py.File(path, "w"))
+                for key, path in partial_paths.items()
+            }
+            for key, merged in merged_files.items():
+                merged.create_dataset(key, (total_rows, *sample_shapes[key]), dtype=fields[key])
+                merged.create_dataset("dates", (total_rows, *sample_shapes["dates"]), dtype=fields["dates"])
 
             offset = 0
             for rank, rows in enumerate(shard_rows):
                 with h5py.File(output_path / f"tmp/{rank}.h5", "r") as shard:
                     for start in range(0, rows, config.batch_size):
                         stop = min(start + config.batch_size, rows)
-                        for key in fields:
-                            merged[key][offset + start : offset + stop] = shard[key][start:stop]
+                        target = slice(offset + start, offset + stop)
+                        dates = shard["dates"][start:stop]
+                        for key, merged in merged_files.items():
+                            merged[key][target] = shard[key][start:stop]
+                            merged["dates"][target] = dates
                 offset += rows
 
-        partial_path.replace(final_path)
+        for key, path in dump_paths.items():
+            partial_paths[key].replace(path)
         shutil.rmtree(output_path / "tmp")
 
     options = {"export": "ALL"}
