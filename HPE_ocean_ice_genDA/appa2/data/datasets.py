@@ -608,95 +608,139 @@ class StructuredGridDataset2(StructuredGridDataset):
 
 
 class LatentBlanketDataset(Dataset):
-    r"""Dataset for latent blankets.
-    This serves as a wrapper around latent encoded data in h5 format.
-    Arguments:
-        path: Path to the h5 dataset file.
-        start_date: Start date of the data split (format: 'YYYY-MM-DD').
-        end_date: End date of the data split (format: 'YYYY-MM-DD').
-        blanket_size: Size of the blankets.
-        standardize: Whether to standardize the data or not.
-        stride: Spacing between blanket elements.
-        noise_level: Level of noise to add to the data (before standardization).
+    """Read aligned blankets from daily HDF5 latent and optional forcing dumps.
+
+    Each sample is (latent, forcing, dates) with a forcing file and
+    (latent, dates) otherwise.
+    Set stride to the spacing in daily rows and noise_level to the standard
+    deviation of Gaussian noise added to the state before standardization.
+    The split endpoints are inclusive YYYY-MM-DD dates.
     """
 
     def __init__(
         self,
-        path: Path,
+        latent_path: Path,
         start_date: str,
         end_date: str,
         blanket_size: int,
         standardize: bool = True,
         stride: int = 1,
         noise_level: float = 0.0,
+        *,
+        forcing_path: Optional[Path] = None,
     ):
         super().__init__()
 
-        self.h5_file = h5py.File(path, "r")
-        self.latents = self.h5_file["latents"]
-        self.forcings = self.h5_file["forcings"]
-        self.dates = torch.as_tensor(self.h5_file["dates"][...])
+        if blanket_size < 1 or stride < 1:
+            raise ValueError("blanket_size and stride must be positive.")
 
-        self.latents_folder = path.parent
+        self.latent_path = Path(latent_path)
+        self.forcing_path = Path(forcing_path) if forcing_path is not None else None
+        self.latents_folder = self.latent_path.parent
         self.blanket_size = blanket_size
         self.standardize = standardize
         self.stride = stride
         self.noise_level = noise_level
+        self._files = {}
+        self._file_pid = None
 
-        start_date = [int(x) for x in start_date.split("-")] 
-        end_date = [int(x) for x in end_date.split("-")]
-        start_date, end_date = torch.as_tensor(start_date), torch.as_tensor(end_date)
-        try:
-            self.start_idx = (self.dates == start_date).all(dim=-1).nonzero().item()
-            self.end_idx = (self.dates == end_date).all(dim=-1).nonzero().item() + 1
-        except RuntimeError as e:
-            raise ValueError("Start or end date not found in the dataset.") from e
+        # Read metadata now. Open array handles only when a worker needs a sample.
+        with h5py.File(self.latent_path, "r") as file:
+            self.dates = torch.as_tensor(file["dates"][...])
+            latent_shape = file["latents"].shape
+        if self.dates.ndim != 2 or self.dates.shape[1] != 4:
+            raise ValueError("Latent dates must have columns for year, month, day, and hour.")
+        if latent_shape[0] != len(self.dates):
+            raise ValueError("Latent rows must match the number of dates.")
+        self._latent_dim = latent_shape[-1]
 
-        stats_path = self.latents_folder / "stats.pth"
+        if self.forcing_path is not None:
+            with h5py.File(self.forcing_path, "r") as file:
+                if (
+                    file["forcings"].shape[0] != len(self.dates)
+                    or not np.array_equal(file["dates"][...], self.dates.numpy())
+                ):
+                    raise ValueError("Forcing rows and dates must match the latent dump.")
+
+        self.start_idx = self._date_index(start_date)
+        self.end_idx = self._date_index(end_date) + 1
+        if self.end_idx <= self.start_idx:
+            raise ValueError("end_date must be on or after start_date.")
+
+        self.latent_mean = self.latent_std = None
+        self.forcing_mean = self.forcing_std = None
         if standardize:
-            if stats_path.exists():
-                stats = safe_load(stats_path)
-                self.latent_mean = stats["latent_mean"]
-                self.latent_std = stats["latent_std"]
-
+            stats_path = self.latents_folder / "stats.pth"
+            if not stats_path.exists():
+                raise ValueError(f"Statistics are not computed: {stats_path}")
+            stats = safe_load(stats_path)
+            self.latent_mean = stats["latent_mean"]
+            self.latent_std = stats["latent_std"]
+            if self.forcing_path is not None:
                 self.forcing_mean = stats["forcing_mean"]
                 self.forcing_std = stats["forcing_std"]
+            if self.noise_level > 0:
+                self.latent_std = torch.sqrt(self.latent_std**2 + self.noise_level**2)
 
-                if self.noise_level > 0:
-                    self.latent_std = torch.sqrt(torch.as_tensor(self.noise_level) ** 2 + self.latent_std**2)
-            else:
-                raise ValueError("Statistics are not computed.")
+    def _date_index(self, date: str) -> int:
+        """Find the unique midnight row for a split endpoint."""
+        timestamp = self.dates.new_tensor([*map(int, date.split("-")), 0])
+        matches = (self.dates == timestamp).all(dim=-1).nonzero(as_tuple=True)[0]
+        if matches.numel() != 1:
+            raise ValueError(f"Expected one midnight row for {date}, found {matches.numel()}.")
+        return matches.item()
+
+    def _get_file(self, path: Path) -> h5py.File:
+        """Open and cache a read-only handle in the current process."""
+        pid = os.getpid()
+        if self._file_pid != pid:
+            self.close()
+            self._file_pid = pid
+        if path not in self._files:
+            self._files[path] = h5py.File(path, "r")
+        return self._files[path]
+
+    def close(self) -> None:
+        """Close cached handles. Later reads reopen them."""
+        for file in self._files.values():
+            file.close()
+        self._files.clear()
+
+    def __getstate__(self) -> dict[str, object]:
+        """Serialize metadata and paths without open HDF5 handles."""
+        return {**self.__dict__, "_files": {}, "_file_pid": None}
 
     def get_stats(self):
-        if not self.standardize:
-            return None, None, None, None
-
-        assert self.latent_mean is not None, "Statistics are not computed."
-        assert self.forcing_mean is not None, "Statistics are not computed."
-
         return self.latent_mean, self.latent_std, self.forcing_mean, self.forcing_std
 
     def get_dim(self):
-        return self.latents[0].shape[-1]
+        return self._latent_dim
 
     def __len__(self):
-        return self.end_idx - self.start_idx - (self.blanket_size - 1) * self.stride
+        return max(0, self.end_idx - self.start_idx - (self.blanket_size - 1) * self.stride)
 
     def __getitem__(self, idx):
-        idx = self.start_idx + idx
-        select = slice(idx, idx + self.blanket_size * self.stride, self.stride)
-        latent_blanket = torch.as_tensor(self.latents[select])
-        forcing_blanket = torch.as_tensor(self.forcings[select])
-        date = self.dates[select]
+        if idx < 0:
+            idx += len(self)
+        if not 0 <= idx < len(self):
+            raise IndexError("Blanket index out of range.")
 
-        if self.noise_level > 0.0:
-            latent_blanket = latent_blanket + torch.randn_like(latent_blanket) * self.noise_level
+        start = self.start_idx + idx
+        select = slice(start, start + self.blanket_size * self.stride, self.stride)
+        latent = torch.as_tensor(self._get_file(self.latent_path)["latents"][select])
 
+        if self.noise_level > 0:
+            latent = latent + torch.randn_like(latent) * self.noise_level
         if self.standardize:
-            latent_blanket = (latent_blanket - self.mean) / self.std
-            forcing_blanket = (forcing_blanket - self.mean) / self.std
+            latent = (latent - self.latent_mean) / self.latent_std
 
-        return latent_blanket, forcing_blanket, date
+        if self.forcing_path is None:
+            return latent, self.dates[select]
+
+        forcing = torch.as_tensor(self._get_file(self.forcing_path)["forcings"][select])
+        if self.standardize:
+            forcing = (forcing - self.forcing_mean) / self.forcing_std
+        return latent, forcing, self.dates[select]
 
 
 def get_datasets(**kwargs) -> Tuple[ERA5Dataset, ERA5Dataset, ERA5Dataset]:
