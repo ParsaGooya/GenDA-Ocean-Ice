@@ -14,7 +14,7 @@ from appa2.config import (
     PATH_GLORYS_25_WET_MASK
 )
 from appa2.grid import SUPPORTED_GRIDS, STRUCTURED_GRIDS
-from appa2.data.datasets import GlorysDataset, NetCDFSource
+from appa2.data.datasets import StructuredGridDataset, NetCDFSource
 from typing import Optional, get_args
 import dataclasses
 
@@ -53,7 +53,7 @@ class dataset_config:
                 )
 
         if self.grid in get_args(STRUCTURED_GRIDS):
-            self.dataset = GlorysDataset
+            self.dataset = StructuredGridDataset
         else:
             self.dataset = None
 

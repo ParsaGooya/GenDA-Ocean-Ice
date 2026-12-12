@@ -67,7 +67,7 @@ def get_weights(
 ) -> Tensor:
     """Build unnormalized float32 weights shaped (channels, N).
 
-    Channel order matches GlorysDataset: surface variables, then all selected
+    Channel order matches StructuredGridDataset: surface variables, then all selected
     levels of each depth variable. Variable weights default to one. Horizontal
     area_per_grid has shape (N,), defaults to one, and may use any consistent
     area units. Output stays on the grid coordinate device and retains node order.

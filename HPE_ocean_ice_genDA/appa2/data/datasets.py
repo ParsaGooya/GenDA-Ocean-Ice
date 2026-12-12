@@ -211,7 +211,7 @@ NetCDFSource = Union[str, Path, Sequence[Union[str, Path]]]
 GlorysSample = Union[Tuple[Tensor, Tensor, Tensor], Tuple[Tensor, Tensor, Tensor, Tensor]]
 
 
-class GlorysDataset(Dataset):
+class StructuredGridDataset(Dataset):
     """Read daily variable/year NetCDF archives using a metadata-only time index.
 
     Files may be supplied individually, as sequences, or as directories searched
@@ -502,16 +502,16 @@ class GlorysDataset(Dataset):
         state['_pid'] = None
         return state
 
-class GlorysDataset2(GlorysDataset):
+class StructuredGridDataset2(StructuredGridDataset):
     """GLORYS interface with ERA5-style lazy xarray/Dask trajectory loading.
 
     Inherits the exact constructor, routing, sampling and output conventions of
-    GlorysDataset. NetCDF variables are opened with one-day Dask chunks, sorted
+    StructuredGridDataset. NetCDF variables are opened with one-day Dask chunks, sorted
     and concatenated along time, then materialized only after sample selection.
     ``dataset`` maps variable names to lazy DataArrays, keeping native forcing
     grids separate. No date-to-file index or custom handle cache is populated.
     ``max_open_files`` is accepted for compatibility but does not control xarray's
-    file manager. Compare with GlorysDataset using identical constructor kwargs.
+    file manager. Compare with StructuredGridDataset using identical constructor kwargs.
     """
 
     def _index_file(self, path: str, names: Sequence[str]) -> None:
