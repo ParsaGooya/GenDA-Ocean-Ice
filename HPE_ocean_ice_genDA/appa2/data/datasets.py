@@ -615,8 +615,6 @@ class LatentBlanketDataset(Dataset):
         start_date: Start date of the data split (format: 'YYYY-MM-DD').
         end_date: End date of the data split (format: 'YYYY-MM-DD').
         blanket_size: Size of the blankets.
-        start_hour: Start hour of the data split (0-23).
-        end_hour: End hour of the data split (0-23).
         standardize: Whether to standardize the data or not.
         stride: Spacing between blanket elements.
         noise_level: Level of noise to add to the data (before standardization).
@@ -628,8 +626,6 @@ class LatentBlanketDataset(Dataset):
         start_date: str,
         end_date: str,
         blanket_size: int,
-        start_hour: int = 0,
-        end_hour: int = 23,
         standardize: bool = True,
         stride: int = 1,
         noise_level: float = 0.0,
@@ -638,6 +634,7 @@ class LatentBlanketDataset(Dataset):
 
         self.h5_file = h5py.File(path, "r")
         self.latents = self.h5_file["latents"]
+        self.forcings = self.h5_file["forcings"]
         self.dates = torch.as_tensor(self.h5_file["dates"][...])
 
         self.latents_folder = path.parent
@@ -646,8 +643,8 @@ class LatentBlanketDataset(Dataset):
         self.stride = stride
         self.noise_level = noise_level
 
-        start_date = [int(x) for x in start_date.split("-")] + [start_hour]
-        end_date = [int(x) for x in end_date.split("-")] + [end_hour]
+        start_date = [int(x) for x in start_date.split("-")] 
+        end_date = [int(x) for x in end_date.split("-")]
         start_date, end_date = torch.as_tensor(start_date), torch.as_tensor(end_date)
         try:
             self.start_idx = (self.dates == start_date).all(dim=-1).nonzero().item()
@@ -659,21 +656,25 @@ class LatentBlanketDataset(Dataset):
         if standardize:
             if stats_path.exists():
                 stats = safe_load(stats_path)
-                self.mean = stats["mean"]
-                self.std = stats["std"]
+                self.latent_mean = stats["latent_mean"]
+                self.latent_std = stats["latent_std"]
+
+                self.forcing_mean = stats["forcing_mean"]
+                self.forcing_std = stats["forcing_std"]
 
                 if self.noise_level > 0:
-                    self.std = torch.sqrt(torch.as_tensor(self.noise_level) ** 2 + self.std**2)
+                    self.latent_std = torch.sqrt(torch.as_tensor(self.noise_level) ** 2 + self.latent_std**2)
             else:
                 raise ValueError("Statistics are not computed.")
 
     def get_stats(self):
         if not self.standardize:
-            return None, None
+            return None, None, None, None
 
-        assert self.mean is not None, "Statistics are not computed."
+        assert self.latent_mean is not None, "Statistics are not computed."
+        assert self.forcing_mean is not None, "Statistics are not computed."
 
-        return self.mean, self.std
+        return self.latent_mean, self.latent_std, self.forcing_mean, self.forcing_std
 
     def get_dim(self):
         return self.latents[0].shape[-1]
@@ -684,16 +685,18 @@ class LatentBlanketDataset(Dataset):
     def __getitem__(self, idx):
         idx = self.start_idx + idx
         select = slice(idx, idx + self.blanket_size * self.stride, self.stride)
-        blanket = torch.as_tensor(self.latents[select])
+        latent_blanket = torch.as_tensor(self.latents[select])
+        forcing_blanket = torch.as_tensor(self.forcings[select])
         date = self.dates[select]
 
         if self.noise_level > 0.0:
-            blanket = blanket + torch.randn_like(blanket) * self.noise_level
+            latent_blanket = latent_blanket + torch.randn_like(latent_blanket) * self.noise_level
 
         if self.standardize:
-            blanket = (blanket - self.mean) / self.std
+            latent_blanket = (latent_blanket - self.mean) / self.std
+            forcing_blanket = (forcing_blanket - self.mean) / self.std
 
-        return blanket, date
+        return latent_blanket, forcing_blanket, date
 
 
 def get_datasets(**kwargs) -> Tuple[ERA5Dataset, ERA5Dataset, ERA5Dataset]:
