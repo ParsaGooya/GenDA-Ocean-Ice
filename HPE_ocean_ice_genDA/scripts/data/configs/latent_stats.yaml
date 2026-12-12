@@ -1,0 +1,22 @@
+latent_path: ???  # /path/to/latents/<dump_id>/glorys-latents.h5
+forcing_path: null  # /path/to/latents/<dump_id>/era5-forcings.h5 for conditioned diffusion
+
+chunk_size: 500  # daily rows per job
+subchunk_size: 10  # daily rows read at once
+
+# Inclusive GLORYS training split.
+start_date: "2010-01-01"
+end_date: "2020-12-31"
+
+hardware:
+  backend: slurm  # or async
+  chunk_stats:
+    cpus: 4
+    ram: 96GB
+    time: "45:00"
+    partition: parry
+  aggregate:
+    cpus: 4
+    ram: 16GB
+    time: "1:00:00"
+    partition: parry
