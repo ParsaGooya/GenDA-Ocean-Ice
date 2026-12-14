@@ -12,7 +12,7 @@ DATA_DIR = Path("/lus/scratch/PGooya/data/glorys/glorys_daily_25")
 MASK_FILE = Path("/lus/scratch/PGooya/data/glorys/static_25/glorys_mask_3D.nc")
 MASK_VARIABLE = "mask"
 OCEAN_VALUE = 1  # Set to 0 for a mask with 0=ocean and 1=land.
-VARIABLES = ("usi", "vsi") #("siconc", "sithick", "usi", "vsi")
+VARIABLES = ("siconc", "sithick", "usi", "vsi")
 GRID_DIMS = ("latitude", "longitude")
 
 
@@ -104,4 +104,4 @@ def main(min_year: int, max_year: int) -> None:
 
 
 if __name__ == "__main__":
-    main(min_year=2010, max_year=2026)
+    main(min_year=1993, max_year=2009)

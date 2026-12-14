@@ -1,10 +1,10 @@
-output_dir: /lus/scratch/PGooya/data/era5_daily_weatherbench2
+output_dir: /lus/scratch/PGooya/data/era5/era5_daily_weatherbench2
 
-start_date: "2010-01-01"
-end_date: "2022-12-31"
+start_date: "1993-01-01"
+end_date: "2009-12-31"
 
 # All longitudes on the native 0.25-degree WeatherBench2 grid.
-south: 24.5
+south: 25
 north: 90.0
 
 hardware:
