@@ -10,6 +10,9 @@ ae:
 grids:
   main: glorys_25
   forcing: era5
+  wet_mask_path: null
+  wet_mask_variable: "mask"
+
 
 train:
   update_steps: 30_000
