@@ -279,7 +279,7 @@ def train(
     if wet_mask_path:
         if ae_arch is not GraphAE:
             raise ValueError("Graph wet masks require a graph autoencoder.")
-        if wet_mask_selection != "nearest":
+        if wet_mask_selection not in ("nearest", "ocean_distance"):
             raise NotImplementedError(
                 f"Wet-mask selection method {wet_mask_selection!r} is not implemented."
             )

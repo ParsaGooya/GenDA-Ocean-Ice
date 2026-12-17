@@ -281,36 +281,6 @@ class GraphAE(nn.Module):
         # Full-sphere reference meshes.
         icospheres = [Icosphere(N) for N in ico_divisions]
 
-        # Regional meshes used by attention.
-        grid, mask = create_original_grid(
-            starting_grid, polar_cap_filter=self.polar_cap_filter, wet_mask=wet_mask,
-        )
-        wet_sampler = (
-            WetMaskSampler(starting_grid, wet_mask, method=wet_mask_selection)
-            if wet_mask is not None else None
-        )
-        self.icosphere_graphs = [
-            sphere.get_graph(polar_cap_filter=self.polar_cap_filter, wet_mask=wet_sampler)
-            for sphere in icospheres
-        ]
-        if wet_sampler is not None and any(len(vertices) == 0 for vertices, _ in self.icosphere_graphs):
-            raise ValueError("The wet mask leaves an empty icosphere level.")
-        if wet_sampler is not None and len(grid) == 0:
-            raise ValueError("The wet mask leaves an empty native grid.")
-
-        self.register_buffer("starting_grid", grid)
-        self.register_buffer("polar_mask", mask)
-
-        enc_grids = [self.starting_grid, *[vertices for vertices, edges in self.icosphere_graphs]]
-        self.register_buffer("in_longitudes", enc_grids[0][:, -1])
-
-        # Create pixel to ico static edges for context
-        static_pool_indices = []
-        for grid in enc_grids[1:]:
-            static_indices = create_edges(grid, enc_grids[0], neighbors=1)[:, -1]
-            static_pool_indices.append(static_indices)
-        self.static_pool_indices_cat = nn.Buffer(torch.cat(static_pool_indices))
-        self.static_pool_sizes = list(map(len, static_pool_indices))
         if not use_hop_pooling:
             # The whole earth surface should be covered
             min_area = 2 / math.sqrt(3)
@@ -333,6 +303,43 @@ class GraphAE(nn.Module):
                 for n_area, sphere in zip(pooling_area, icospheres)
             ]
 
+        # Regional meshes used by attention.
+        grid, mask = create_original_grid(
+            starting_grid, polar_cap_filter=self.polar_cap_filter, wet_mask=wet_mask,
+        )
+        wet_sampler = (
+            WetMaskSampler(starting_grid, wet_mask, method=wet_mask_selection)
+            if wet_mask is not None else None
+        )
+        use_ocean_distance = wet_sampler is not None and wet_mask_selection == "ocean_distance"
+        if use_ocean_distance and len(pool_args) != len(icospheres):
+            raise ValueError("ocean_distance requires a pooling radius for each icosphere level.")
+        self.icosphere_graphs = [
+            sphere.get_graph(
+                polar_cap_filter=self.polar_cap_filter,
+                wet_mask=wet_sampler,
+                max_arc=pool_args[level]["max_arc"] if use_ocean_distance else None,
+            )
+            for level, sphere in enumerate(icospheres)
+        ]
+        if wet_sampler is not None and any(len(vertices) == 0 for vertices, _ in self.icosphere_graphs):
+            raise ValueError("The wet mask leaves an empty icosphere level.")
+        if wet_sampler is not None and len(grid) == 0:
+            raise ValueError("The wet mask leaves an empty native grid.")
+
+        self.register_buffer("starting_grid", grid)
+        self.register_buffer("polar_mask", mask)
+
+        enc_grids = [self.starting_grid, *[vertices for vertices, edges in self.icosphere_graphs]]
+        self.register_buffer("in_longitudes", enc_grids[0][:, -1])
+
+        # Create pixel to ico static edges for context
+        static_pool_indices = []
+        for grid in enc_grids[1:]:
+            static_indices = create_edges(grid, enc_grids[0], neighbors=1)[:, -1]
+            static_pool_indices.append(static_indices)
+        self.static_pool_indices_cat = nn.Buffer(torch.cat(static_pool_indices))
+        self.static_pool_sizes = list(map(len, static_pool_indices))
         pool_edges = []
         pool_q_features = []
         pool_k_features = []

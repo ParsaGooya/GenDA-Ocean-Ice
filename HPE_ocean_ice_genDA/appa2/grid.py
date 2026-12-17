@@ -272,14 +272,16 @@ class WetMaskSampler:
     """Reuse a spherical nearest-neighbor index over a rectilinear wet mask."""
 
     def __init__(self, grid_name: SUPPORTED_GRIDS, wet_mask: DataArray, method: str = "nearest"):
-        if method != "nearest":
+        if method not in ("nearest", "ocean_distance"):
             raise NotImplementedError(f"Wet-mask selection method {method!r} is not implemented.")
         if grid_name in get_args(SUPPORTED_GRIDS) and grid_name not in get_args(STRUCTURED_GRIDS):
             raise NotImplementedError(f"Wet-mask coverage for {grid_name!r} is not implemented.")
 
         coords, lat, lon, wet = _wet_mask_grid(grid_name, wet_mask)
+        self.method = method
         self._wet = wet.flatten()
-        self._tree = KDTree(latlon_to_xyz(coords))
+        tree_coords = coords[self._wet] if method == "ocean_distance" else coords
+        self._tree = KDTree(latlon_to_xyz(tree_coords))
 
         if grid_name in get_args(STRUCTURED_GRIDS):
             # Coverage extends half a grid cell beyond the outer centers.
@@ -296,16 +298,22 @@ class WetMaskSampler:
         else:
             raise NotImplementedError()
 
-    def __call__(self, vertices: Tensor) -> Tensor:
+    def __call__(self, vertices: Tensor, *, max_arc: Optional[float] = None) -> Tensor:
         """Return wet flags in vertex order, excluding points outside coverage."""
+        if self.method == "ocean_distance":
+            if max_arc is None or not 0 < max_arc <= math.pi:
+                raise ValueError("ocean_distance requires max_arc in (0, pi] radians.")
         coords = vertices.detach().to(device="cpu", dtype=torch.float64)
         lat, lon = coords.unbind(dim=-1)
         covered = (lat >= self._lat_min) & (lat <= self._lat_max)
         covered &= (lon - self._lon_min) % 360 <= self._lon_width + 1e-8
         keep = torch.zeros(len(coords), dtype=torch.bool)
         if covered.any():
-            _, indices = self._tree.query(latlon_to_xyz(coords[covered]))
-            keep[covered] = self._wet[indices]
+            distances, indices = self._tree.query(latlon_to_xyz(coords[covered]))
+            if self.method == "ocean_distance":
+                keep[covered] = torch.as_tensor(distances) <= arc_to_chord(max_arc)
+            else:
+                keep[covered] = self._wet[indices]
         return keep.to(vertices.device)
 
 
@@ -518,9 +526,10 @@ class Icosphere:
         *,
         method: str = "nearest",
         grid_name: Optional[SUPPORTED_GRIDS] = None,
+        max_arc: Optional[float] = None,
     ) -> Tensor:
         """Sample wet flags for vertices. A DataArray requires its source grid name."""
-        if method != "nearest":
+        if method not in ("nearest", "ocean_distance"):
             raise NotImplementedError(f"Wet-mask selection method {method!r} is not implemented.")
         if isinstance(wet_mask, WetMaskSampler):
             sampler = wet_mask
@@ -528,7 +537,7 @@ class Icosphere:
             if grid_name is None:
                 raise ValueError("grid_name is required when passing a wet-mask DataArray.")
             sampler = WetMaskSampler(grid_name, wet_mask, method=method)
-        return sampler(self.vertices if vertices is None else vertices)
+        return sampler(self.vertices if vertices is None else vertices, max_arc=max_arc)
 
     def get_graph(
         self,
@@ -538,6 +547,7 @@ class Icosphere:
         wet_mask: Optional[DataArray | WetMaskSampler] = None,
         wet_mask_selection: str = "nearest",
         grid_name: Optional[SUPPORTED_GRIDS] = None,
+        max_arc: Optional[float] = None,
     ):
         """Return the full or filtered graph.
 
@@ -548,7 +558,7 @@ class Icosphere:
             (vertices, edges) when return_edges=True.
             vertices otherwise.
         """
-        if wet_mask_selection != "nearest":
+        if wet_mask_selection not in ("nearest", "ocean_distance"):
             raise NotImplementedError(
                 f"Wet-mask selection method {wet_mask_selection!r} is not implemented."
             )
@@ -569,7 +579,8 @@ class Icosphere:
 
         if wet_mask is not None:
             wet = self.get_wet_mask(
-                wet_mask, self.vertices[keep], method=wet_mask_selection, grid_name=grid_name,
+                wet_mask, self.vertices[keep], method=wet_mask_selection,
+                grid_name=grid_name, max_arc=max_arc,
             )
             polar_keep = keep
             keep = torch.zeros_like(polar_keep)
