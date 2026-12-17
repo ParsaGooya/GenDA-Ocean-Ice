@@ -287,15 +287,15 @@ def train(
         if rank == 0:
             if previous_archive:
                 wet_mask = load_graph_wet_mask(
-                    prev_runpath / previous_archive, 
-                    cfg.grids.main, 
+                    prev_runpath / previous_archive,
+                    cfg.grids.main,
                     wet_mask_variable,
                 )
             else:
                 wet_mask = load_graph_wet_mask(
-                    Path(wet_mask_path).expanduser(), 
-                    cfg.grids.main, 
-                    wet_mask_variable, 
+                    Path(wet_mask_path).expanduser(),
+                    cfg.grids.main,
+                    wet_mask_variable,
                     data_configs.depth_dim_name,
                 )
             temp_path = archive_path.with_suffix(".partial.nc")
