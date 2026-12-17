@@ -12,6 +12,7 @@ grids:
   forcing: era5
   wet_mask_path: null
   wet_mask_variable: "mask"
+  wet_mask_selection: nearest
 
 
 train:
