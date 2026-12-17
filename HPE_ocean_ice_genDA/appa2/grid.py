@@ -2,10 +2,11 @@ r"""Grid and mesh helpers."""
 
 import math
 import torch
+from xarray import DataArray
 
 from scipy.spatial import KDTree
 from torch import LongTensor, Tensor
-from typing import Final, Optional, Sequence, Literal
+from typing import Final, Optional, Sequence, Literal, get_args
 
 
 
@@ -246,10 +247,74 @@ def create_glorys(
 
     return torch.cartesian_prod(lat, lon).float()
 
+def _wet_mask_grid(grid_name: SUPPORTED_GRIDS, wet_mask: DataArray) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Return paired coordinates, sorted axes, and wet flags."""
+    if grid_name not in get_args(SUPPORTED_GRIDS):
+        raise ValueError(f"Unsupported wet-mask grid {grid_name!r}.")
+    if grid_name in get_args(STRUCTURED_GRIDS):
+        field = wet_mask.transpose("latitude", "longitude")
+        lat = torch.tensor(field.latitude.values, dtype=torch.float64)
+        lon = torch.tensor(field.longitude.values, dtype=torch.float64)
+        lat, lat_order = lat.sort()
+        lon, lon_order = ((lon + 180) % 360 - 180).sort()
+        for axis in (lat, lon):
+            if not axis.numel() or not axis.isfinite().all() or (axis.diff() <= 0).any():
+                raise ValueError("Wet-mask coordinates must be finite, nonempty and unique.")
+        wet = torch.tensor(field.values == 1)[lat_order][:, lon_order]
+        coords = torch.cartesian_prod(lat, lon)
+    else:
+        raise NotImplementedError(f"Wet-mask coordinates for {grid_name!r} are not implemented.")
+
+    return coords, lat, lon, wet
+
+
+class WetMaskSampler:
+    """Reuse a spherical nearest-neighbor index over a rectilinear wet mask."""
+
+    def __init__(self, grid_name: SUPPORTED_GRIDS, wet_mask: DataArray, method: str = "nearest"):
+        if method != "nearest":
+            raise NotImplementedError(f"Wet-mask selection method {method!r} is not implemented.")
+        if grid_name in get_args(SUPPORTED_GRIDS) and grid_name not in get_args(STRUCTURED_GRIDS):
+            raise NotImplementedError(f"Wet-mask coverage for {grid_name!r} is not implemented.")
+
+        coords, lat, lon, wet = _wet_mask_grid(grid_name, wet_mask)
+        self._wet = wet.flatten()
+        self._tree = KDTree(latlon_to_xyz(coords))
+
+        if grid_name in get_args(STRUCTURED_GRIDS):
+            # Coverage extends half a grid cell beyond the outer centers.
+            self._lat_min = lat[0] - (lat[1] - lat[0]) / 2 if len(lat) > 1 else lat[0]
+            self._lat_max = lat[-1] + (lat[-1] - lat[-2]) / 2 if len(lat) > 1 else lat[-1]
+            circular_gaps = torch.cat((lon.diff(), lon[:1] + 360 - lon[-1:]))
+            # Start the covered arc just after the largest longitude gap.
+            start = (int(circular_gaps.argmax()) + 1) % len(lon)
+            arc = (lon.roll(-start) - lon[start]) % 360
+            left = arc[1] / 2 if len(arc) > 1 else 0.0
+            right = (arc[-1] - arc[-2]) / 2 if len(arc) > 1 else 0.0
+            self._lon_min = lon[start] - left
+            self._lon_width = arc[-1] + left + right
+        else:
+            raise NotImplementedError()
+
+    def __call__(self, vertices: Tensor) -> Tensor:
+        """Return wet flags in vertex order, excluding points outside coverage."""
+        coords = vertices.detach().to(device="cpu", dtype=torch.float64)
+        lat, lon = coords.unbind(dim=-1)
+        covered = (lat >= self._lat_min) & (lat <= self._lat_max)
+        covered &= (lon - self._lon_min) % 360 <= self._lon_width + 1e-8
+        keep = torch.zeros(len(coords), dtype=torch.bool)
+        if covered.any():
+            _, indices = self._tree.query(latlon_to_xyz(coords[covered]))
+            keep[covered] = self._wet[indices]
+        return keep.to(vertices.device)
+
+
 def create_original_grid(
         grid_name: SUPPORTED_GRIDS,
         polar_cap_filter: Optional[PolarCapFilter] = None,
+        wet_mask: Optional[DataArray] = None,
     ) -> tuple[Tensor, Tensor]:
+        """Return retained coordinates and a mask in full native-grid order."""
 
         if grid_name == "N_320":
             coord = create_N320()
@@ -266,13 +331,21 @@ def create_original_grid(
                 f"Unsupported grid {grid_name}. Supported grids are 'N_320', 'glorys', 'riops'."
             )
 
-        if polar_cap_filter is not None:
-            mask = polar_cap_filter(coord)
-            coord = coord[mask]
-        else: 
-            mask = torch.ones(coord.shape[0], dtype=torch.bool)
+        mask = (
+            polar_cap_filter(coord) if polar_cap_filter is not None
+            else torch.ones(len(coord), dtype=torch.bool)
+        )
+        if wet_mask is not None:
+            mask_coords, _, _, wet = _wet_mask_grid(grid_name, wet_mask)
+            mask_coords = mask_coords.to(coord)
+            if mask_coords.shape != coord.shape or not torch.allclose(
+                mask_coords, coord, atol=1e-4, rtol=0,
+            ):
+                raise ValueError("Wet-mask coordinates do not match the full native grid.")
+            mask = mask & wet.flatten()
 
-        return coord, mask
+        return coord[mask], mask
+
 
 def _project(v):
     r"""Projects a vertex onto the unit sphere.
@@ -438,10 +511,33 @@ class Icosphere:
         """Number of vertices on the full sphere."""
         return self.vertices.shape[0]
 
+    def get_wet_mask(
+        self,
+        wet_mask: DataArray | WetMaskSampler,
+        vertices: Optional[Tensor] = None,
+        *,
+        method: str = "nearest",
+        grid_name: Optional[SUPPORTED_GRIDS] = None,
+    ) -> Tensor:
+        """Sample wet flags for vertices. A DataArray requires its source grid name."""
+        if method != "nearest":
+            raise NotImplementedError(f"Wet-mask selection method {method!r} is not implemented.")
+        if isinstance(wet_mask, WetMaskSampler):
+            sampler = wet_mask
+        else:
+            if grid_name is None:
+                raise ValueError("grid_name is required when passing a wet-mask DataArray.")
+            sampler = WetMaskSampler(grid_name, wet_mask, method=method)
+        return sampler(self.vertices if vertices is None else vertices)
+
     def get_graph(
         self,
         polar_cap_filter: Optional[PolarCapFilter] = None,
         return_edges: bool = True,
+        *,
+        wet_mask: Optional[DataArray | WetMaskSampler] = None,
+        wet_mask_selection: str = "nearest",
+        grid_name: Optional[SUPPORTED_GRIDS] = None,
     ):
         """Return the full or filtered graph.
 
@@ -452,17 +548,32 @@ class Icosphere:
             (vertices, edges) when return_edges=True.
             vertices otherwise.
         """
-        if polar_cap_filter is None:
+        if wet_mask_selection != "nearest":
+            raise NotImplementedError(
+                f"Wet-mask selection method {wet_mask_selection!r} is not implemented."
+            )
+        if polar_cap_filter is None and wet_mask is None:
             if return_edges:
                 return self.vertices.clone(), self.edges.clone()
             return self.vertices.clone()
 
-        keep = polar_cap_filter(self.vertices)
+        keep = (
+            polar_cap_filter(self.vertices) if polar_cap_filter is not None
+            else torch.ones(self.num_vertices, dtype=torch.bool, device=self.vertices.device)
+        )
 
         if keep.dtype != torch.bool or keep.shape != (self.num_vertices,):
             raise ValueError(
                 "polar_cap_filter must return a Boolean mask of shape (N,)."
             )
+
+        if wet_mask is not None:
+            wet = self.get_wet_mask(
+                wet_mask, self.vertices[keep], method=wet_mask_selection, grid_name=grid_name,
+            )
+            polar_keep = keep
+            keep = torch.zeros_like(polar_keep)
+            keep[polar_keep] = wet
 
         vertices = self.vertices[keep]
 
