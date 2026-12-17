@@ -1,7 +1,6 @@
 r"""Save and load tools for autoencoder models."""
 
 import shutil
-from HPE_ocean_ice_genDA.appa2.grid import STRUCTURED_GRIDS, SUPPORTED_GRIDS
 import torch
 import xarray as xr
 
@@ -9,6 +8,7 @@ from omegaconf import OmegaConf, open_dict
 from pathlib import Path
 from typing import Union, get_args
 
+from appa2.grid import STRUCTURED_GRIDS, SUPPORTED_GRIDS
 from appa2.nn.cae import ConvAE, conv_ae
 from appa2.nn.gae import GraphAE
 from appa2.nn.triggers import skip_init
@@ -62,26 +62,25 @@ WET_MASK_ARCHIVE = "graph_wet_mask.nc"
 
 
 def load_graph_wet_mask(
-        path: Path, 
-        grid_name: str,
-        variable: str, 
-        depth_dim: str | None = None)
-    -> xr.DataArray:
+    path: Path,
+    grid_name: SUPPORTED_GRIDS,
+    variable: str,
+    depth_dim: str | None = None,
+) -> xr.DataArray:
     """Load the named surface mask from NetCDF, selecting the shallowest level."""
     if grid_name not in get_args(SUPPORTED_GRIDS):
         raise ValueError(f"Unsupported wet-mask grid {grid_name!r}.")
+    if grid_name not in get_args(STRUCTURED_GRIDS):
+        raise NotImplementedError(f"Graph wet-mask loading for {grid_name!r} is not implemented.")
     with xr.open_dataset(path) as dataset:
         field = dataset[variable]
         if depth_dim is not None and depth_dim in field.dims:
             if depth_dim not in field.coords or not field.sizes[depth_dim]:
                 raise ValueError(f"Wet mask requires a populated {depth_dim!r} coordinate.")
             field = field.sortby(depth_dim).isel({depth_dim: 0}, drop=True)
-        if grid_name in get_args(STRUCTURED_GRIDS):
-            if set(field.dims) != {"latitude", "longitude"}:
-                raise ValueError("The graph wet mask must have latitude and longitude dimensions.")
-            return field.transpose("latitude", "longitude").load()
-        else:
-            raise NotImplementedError()
+        if set(field.dims) != {"latitude", "longitude"}:
+            raise ValueError("The graph wet mask must have latitude and longitude dimensions.")
+        return field.transpose("latitude", "longitude").load()
 
 
 def archive_auto_encoder(source: Path, destination: Path, checkpoint: str) -> None:
@@ -140,7 +139,7 @@ def load_auto_encoder(
         if ae_arch is not GraphAE:
             raise ValueError("Graph wet masks require a graph autoencoder.")
         model_kwargs["wet_mask"] = load_graph_wet_mask(
-            path / mask_archive, grids.get("wet_mask_variable", "mask"),
+            path / mask_archive, config_ae.starting_grid, grids.get("wet_mask_variable", "mask"),
         )
         model_kwargs["wet_mask_selection"] = grids.get("wet_mask_selection", "nearest")
     if eval_mode:
