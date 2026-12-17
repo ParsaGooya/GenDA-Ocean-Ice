@@ -1,13 +1,14 @@
 r"""Save and load tools for autoencoder models."""
 
 import shutil
+from HPE_ocean_ice_genDA.appa2.grid import STRUCTURED_GRIDS, SUPPORTED_GRIDS
 import torch
+import xarray as xr
 
 from omegaconf import OmegaConf, open_dict
 from pathlib import Path
-from typing import Union
+from typing import Union, get_args
 
-from appa2.config.hydra import compose
 from appa2.nn.cae import ConvAE, conv_ae
 from appa2.nn.gae import GraphAE
 from appa2.nn.triggers import skip_init
@@ -57,6 +58,43 @@ def select_ae_architecture(name_ae: str):
         raise NotImplementedError(f"Unknown ae type with name {name_ae}")
 
 
+WET_MASK_ARCHIVE = "graph_wet_mask.nc"
+
+
+def load_graph_wet_mask(
+        path: Path, 
+        grid_name: str,
+        variable: str, 
+        depth_dim: str | None = None)
+    -> xr.DataArray:
+    """Load the named surface mask from NetCDF, selecting the shallowest level."""
+    if grid_name not in get_args(SUPPORTED_GRIDS):
+        raise ValueError(f"Unsupported wet-mask grid {grid_name!r}.")
+    with xr.open_dataset(path) as dataset:
+        field = dataset[variable]
+        if depth_dim is not None and depth_dim in field.dims:
+            if depth_dim not in field.coords or not field.sizes[depth_dim]:
+                raise ValueError(f"Wet mask requires a populated {depth_dim!r} coordinate.")
+            field = field.sortby(depth_dim).isel({depth_dim: 0}, drop=True)
+        if grid_name in get_args(STRUCTURED_GRIDS):
+            if set(field.dims) != {"latitude", "longitude"}:
+                raise ValueError("The graph wet mask must have latitude and longitude dimensions.")
+            return field.transpose("latitude", "longitude").load()
+        else:
+            raise NotImplementedError()
+
+
+def archive_auto_encoder(source: Path, destination: Path, checkpoint: str) -> None:
+    """Archive a checkpoint and the inputs needed to rebuild its graph."""
+    config = OmegaConf.load(source / "config.yaml")
+    mask_archive = config.get("grids", {}).get("wet_mask_archive")
+    destination.mkdir(parents=True, exist_ok=True)
+    if mask_archive:
+        shutil.copy2(source / mask_archive, destination / mask_archive)
+    shutil.copy2(source / f"{checkpoint}.pth", destination / "model.pth")
+    shutil.copy2(source / "config.yaml", destination / "config.yaml")
+
+
 def load_auto_encoder(
     path: Path,
     model_name: str = "model_best",
@@ -75,7 +113,8 @@ def load_auto_encoder(
     """
 
     with open(path / "config.yaml", "r") as file:
-        config_ae = OmegaConf.load(file).get("ae")
+        config = OmegaConf.load(file)
+        config_ae = config.ae
         name_ae = config_ae.pop("name", None)
 
         config_ae.pop("latent_shape", None)
@@ -94,11 +133,21 @@ def load_auto_encoder(
     checkpoint = safe_load(ckpt_path, map_location=device)
 
     ae_arch = select_ae_architecture(name_ae)
+    model_kwargs = {}
+    grids = config.get("grids", {})
+    mask_archive = grids.get("wet_mask_archive")
+    if mask_archive:
+        if ae_arch is not GraphAE:
+            raise ValueError("Graph wet masks require a graph autoencoder.")
+        model_kwargs["wet_mask"] = load_graph_wet_mask(
+            path / mask_archive, grids.get("wet_mask_variable", "mask"),
+        )
+        model_kwargs["wet_mask_selection"] = grids.get("wet_mask_selection", "nearest")
     if eval_mode:
         with skip_init():
-            ae = ae_arch(**config_ae)
+            ae = ae_arch(**config_ae, **model_kwargs)
     else:
-        ae = ae_arch(**config_ae)
+        ae = ae_arch(**config_ae, **model_kwargs)
     ae.load_state_dict(checkpoint)
 
     if eval_mode:
