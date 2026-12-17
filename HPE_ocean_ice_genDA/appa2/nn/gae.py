@@ -346,7 +346,7 @@ class GraphAE(nn.Module):
         encoder_q_idx = []
         decoder_q_idx = []
 
-        for key, query, pool_arg in zip(enc_grids[:-1], enc_grids[1:], pool_args):
+        for level, (key, query, pool_arg) in enumerate(zip(enc_grids[:-1], enc_grids[1:], pool_args)):
 
             ed = create_edges(query, key, **pool_arg)
 
@@ -355,10 +355,10 @@ class GraphAE(nn.Module):
             decoder_degree = torch.bincount(ed[:, 1], minlength=len(key))
 
             if (encoder_degree == 0).any():
-                raise ValueError("Some encoder query nodes have no pooling edges.")
+                raise ValueError(f"Some encoder query nodes at level {level} have no pooling edges.")
 
             if (decoder_degree == 0).any():
-                raise ValueError("Some decoder query nodes have no pooling edges.")
+                raise ValueError(f"Some decoder query nodes at level {level} have no pooling edges.")
 
 
             pool_edges.append(ed)
