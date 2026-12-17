@@ -271,7 +271,18 @@ def _wet_mask_grid(grid_name: SUPPORTED_GRIDS, wet_mask: DataArray) -> tuple[Ten
 class WetMaskSampler:
     """Reuse a spherical nearest-neighbor index over a rectilinear wet mask."""
 
-    def __init__(self, grid_name: SUPPORTED_GRIDS, wet_mask: DataArray, method: str = "nearest"):
+    def __init__(
+        self, grid_name: SUPPORTED_GRIDS, wet_mask: DataArray, method: str = "nearest",
+        *, ocean_coords: Optional[Tensor] = None,
+    ):
+        """Build a nearest-neighbor index for wet-mask selection.
+
+        For ``ocean_distance``, ``ocean_coords`` optionally supplies the wet
+        native-grid coordinates as an (N, 2) tensor of latitude and longitude
+        in degrees. GraphAE supplies its wet, polar-filtered pooling keys.
+        If omitted, all wet cell coordinates are read from ``wet_mask``.
+        The ``nearest`` method uses all cells in ``wet_mask``.
+        """
         if method not in ("nearest", "ocean_distance"):
             raise NotImplementedError(f"Wet-mask selection method {method!r} is not implemented.")
         if grid_name in get_args(SUPPORTED_GRIDS) and grid_name not in get_args(STRUCTURED_GRIDS):
@@ -280,7 +291,10 @@ class WetMaskSampler:
         coords, lat, lon, wet = _wet_mask_grid(grid_name, wet_mask)
         self.method = method
         self._wet = wet.flatten()
-        tree_coords = coords[self._wet] if method == "ocean_distance" else coords
+        tree_coords = coords
+        if method == "ocean_distance":
+            tree_coords = coords[self._wet] if ocean_coords is None else ocean_coords
+        self._tree_dtype = tree_coords.dtype
         self._tree = KDTree(latlon_to_xyz(tree_coords))
 
         if grid_name in get_args(STRUCTURED_GRIDS):
@@ -309,7 +323,8 @@ class WetMaskSampler:
         covered &= (lon - self._lon_min) % 360 <= self._lon_width + 1e-8
         keep = torch.zeros(len(coords), dtype=torch.bool)
         if covered.any():
-            distances, indices = self._tree.query(latlon_to_xyz(coords[covered]))
+            query_coords = coords[covered].to(dtype=self._tree_dtype)
+            distances, indices = self._tree.query(latlon_to_xyz(query_coords))
             if self.method == "ocean_distance":
                 keep[covered] = torch.as_tensor(distances) <= arc_to_chord(max_arc)
             else:

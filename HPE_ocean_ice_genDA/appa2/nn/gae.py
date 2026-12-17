@@ -308,7 +308,10 @@ class GraphAE(nn.Module):
             starting_grid, polar_cap_filter=self.polar_cap_filter, wet_mask=wet_mask,
         )
         wet_sampler = (
-            WetMaskSampler(starting_grid, wet_mask, method=wet_mask_selection)
+            WetMaskSampler(
+                starting_grid, wet_mask, method=wet_mask_selection,
+                ocean_coords=grid if wet_mask_selection == "ocean_distance" else None,
+            )
             if wet_mask is not None else None
         )
         use_ocean_distance = wet_sampler is not None and wet_mask_selection == "ocean_distance"
