@@ -39,7 +39,10 @@ from appa2.grid import create_original_grid
 from appa2.losses import AELoss, dynamic_ice_loss_config, get_weights, get_area_weights
 from appa2.optim import get_optimizer, safe_gd_step
 
-from appa2.save import safe_load, safe_save, select_ae_architecture
+from appa2.nn.gae import GraphAE
+from appa2.save import (
+    WET_MASK_ARCHIVE, load_graph_wet_mask, safe_load, safe_save, select_ae_architecture,
+)
 from appa2.data.data_config import get_dataset_specs
 cloudpickle.register_pickle_by_value(appa2)
 
@@ -239,8 +242,72 @@ def train(
         cfg.ae["starting_grid"] = data_configs.grid
         cfg.ae["forcing_grid"] = cfg.grids.get("forcing", None)
 
+    PATH = PATH_AE / f"{runid}"
+    runpath = PATH / f"{lap}"
+    runpath.mkdir(parents=True, exist_ok=True)
+
+    if lap > 0:
+        prev_runpath = PATH / f"{lap - 1}"
+
+        if not prev_runpath.exists() or not (prev_runpath / "metadata.yaml").exists():
+            print("Previous lap does not exist or ran for too short. Exiting.")
+
+            dist.destroy_process_group()
+            return
+
     ae_arch = select_ae_architecture(cfg.ae.name)
-    ae = ae_arch(**cfg.ae).to(device)
+    model_kwargs = {}
+    wet_mask_path = cfg.grids.get("wet_mask_path")
+    wet_mask_variable = cfg.grids.get("wet_mask_variable", "mask")
+    wet_mask_selection = cfg.grids.get("wet_mask_selection", "nearest")
+    previous_archive = None
+    if lap > 0:
+        previous_grids = OmegaConf.load(prev_runpath / "config.yaml").grids
+        previous_archive = previous_grids.get("wet_mask_archive")
+        if bool(previous_archive) != bool(wet_mask_path) or (
+            previous_archive and any(
+                previous_grids.get(key, default) != cfg.grids.get(key, default)
+                for key, default in (
+                    ("wet_mask_path", None),
+                    ("wet_mask_variable", "mask"),
+                    ("wet_mask_selection", "nearest"),
+                )
+            )
+        ):
+            raise ValueError("Graph wet-mask settings changed. Start a new training run.")
+
+    if wet_mask_path:
+        if ae_arch is not GraphAE:
+            raise ValueError("Graph wet masks require a graph autoencoder.")
+        if wet_mask_selection != "nearest":
+            raise NotImplementedError(
+                f"Wet-mask selection method {wet_mask_selection!r} is not implemented."
+            )
+        archive_path = runpath / WET_MASK_ARCHIVE
+        if rank == 0:
+            if previous_archive:
+                wet_mask = load_graph_wet_mask(
+                    prev_runpath / previous_archive, 
+                    cfg.grids.main, 
+                    wet_mask_variable,
+                )
+            else:
+                wet_mask = load_graph_wet_mask(
+                    Path(wet_mask_path).expanduser(), 
+                    cfg.grids.main, 
+                    wet_mask_variable, 
+                    data_configs.depth_dim_name,
+                )
+            temp_path = archive_path.with_suffix(".partial.nc")
+            wet_mask.to_netcdf(temp_path)
+            temp_path.replace(archive_path)
+        dist.barrier()
+        model_kwargs["wet_mask"] = load_graph_wet_mask(archive_path, cfg.grids.main, wet_mask_variable)
+        model_kwargs["wet_mask_selection"] = wet_mask_selection
+        with open_dict(cfg.grids):
+            cfg.grids.wet_mask_archive = WET_MASK_ARCHIVE
+
+    ae = ae_arch(**cfg.ae, **model_kwargs).to(device)
 
     latent_shape = ae.latent_shape
 
@@ -255,19 +322,7 @@ def train(
         **cfg.optim,
     )
 
-    PATH = PATH_AE / f"{runid}"
-    runpath = PATH / f"{lap}"
-    runpath.mkdir(parents=True, exist_ok=True)
-
     if lap > 0:
-        prev_runpath = PATH / f"{lap - 1}"
-
-        if not prev_runpath.exists() or not (prev_runpath / "metadata.yaml").exists():
-            print("Previous lap does not exist or ran for too short. Exiting.")
-
-            dist.destroy_process_group()
-            return
-
         for obj, name in zip(
             (ae.module, optimizer, scheduler), ("model", "optimizer", "scheduler")
         ):
