@@ -30,7 +30,7 @@ from appa2.data.data_config import get_dataset_specs
 from appa2.data.dataloaders import get_dataloader, prepare_batch
 from appa2.data.transforms import StandardizeTransform
 from appa2.date import split_daily_interval
-from appa2.save import load_auto_encoder
+from appa2.save import archive_auto_encoder, load_auto_encoder
 
 
 def dump_to_latent(config):
@@ -46,12 +46,8 @@ def dump_to_latent(config):
     output_path = model_path / "latents" / config.id
     (output_path / "tmp").mkdir(parents=True, exist_ok=True)
 
-    # Copy AE
-    (output_path / "ae").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(model_path / "config.yaml", output_path / "ae" / "config.yaml")
-    shutil.copy2(
-        model_path / ("model_best.pth" if use_best else "model_last.pth"),
-        output_path / "ae" / "model.pth",
+    archive_auto_encoder(
+        model_path, output_path / "ae", "model_best" if use_best else "model_last",
     )
     train_config =  compose(model_path / "config.yaml")
     data_configs = get_dataset_specs(train_config.grids.main) 

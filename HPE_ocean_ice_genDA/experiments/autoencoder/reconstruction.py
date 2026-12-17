@@ -55,7 +55,7 @@ from appa2.data.dataloaders import get_dataloader, prepare_batch
 from appa2.data.transforms import StandardizeTransform
 from appa2.date import get_date_features, split_daily_interval
 from appa2.losses import get_area_weights, get_weights
-from appa2.save import load_auto_encoder
+from appa2.save import archive_auto_encoder, load_auto_encoder
 
 ICE_METRIC_KEYS = ("ice_masked_std_mse", "ice_masked_signed_errors_histograms")
 
@@ -338,9 +338,7 @@ def run_reconstruction(config):
     tmp_dir = output_path / "tmp"
     archived_model = output_path / "ae"
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    archived_model.mkdir(exist_ok=True)
-    shutil.copy2(model_path / "config.yaml", archived_model / "config.yaml")
-    shutil.copy2(model_path / f"model_{config.checkpoint}.pth", archived_model / "model.pth")
+    archive_auto_encoder(model_path, archived_model, f"model_{config.checkpoint}")
     OmegaConf.save(config, output_path / "config.yaml")
 
     @job(name="appa2 reconstruction (compute)", array=len(intervals), **config.hardware.latent_chunk)
