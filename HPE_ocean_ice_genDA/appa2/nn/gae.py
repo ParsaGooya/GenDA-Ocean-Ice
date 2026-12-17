@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 
 from torch import Tensor
+from xarray import DataArray
 from typing import Optional, Sequence, Tuple, get_args
 
 from appa2.date import get_local_time_encoding, get_year_progress_encoding
@@ -15,7 +16,8 @@ from appa2.grid import (
     latlon_to_xyz,
     PolarCapFilter,
     SUPPORTED_GRIDS,
-    POLAR_GRIDS
+    POLAR_GRIDS,
+    WetMaskSampler,
 )
 from appa2.nn.graph import GraphPoolAttention, GraphSelfAttention, GraphDistancePool
 from appa2.nn.layers import Linear, SirenEmbedding
@@ -244,6 +246,8 @@ class GraphAE(nn.Module):
         forcing_pooling_method: str = "distance",
         predict_ice_presence: bool = False,
         forcing_latent_injection: str = "both", # "encoder", "decoder", "both" 
+        wet_mask: Optional[DataArray] = None,
+        wet_mask_selection: str = "nearest",
         **kwargs,
     ):
         super().__init__()
@@ -278,12 +282,21 @@ class GraphAE(nn.Module):
         icospheres = [Icosphere(N) for N in ico_divisions]
 
         # Regional meshes used by attention.
+        grid, mask = create_original_grid(
+            starting_grid, polar_cap_filter=self.polar_cap_filter, wet_mask=wet_mask,
+        )
+        wet_sampler = (
+            WetMaskSampler(starting_grid, wet_mask, method=wet_mask_selection)
+            if wet_mask is not None else None
+        )
         self.icosphere_graphs = [
-            sphere.get_graph(polar_cap_filter=self.polar_cap_filter)
+            sphere.get_graph(polar_cap_filter=self.polar_cap_filter, wet_mask=wet_sampler)
             for sphere in icospheres
         ]
-
-        grid, mask = create_original_grid(starting_grid, polar_cap_filter=self.polar_cap_filter)
+        if wet_sampler is not None and any(len(vertices) == 0 for vertices, _ in self.icosphere_graphs):
+            raise ValueError("The wet mask leaves an empty icosphere level.")
+        if wet_sampler is not None and len(grid) == 0:
+            raise ValueError("The wet mask leaves an empty native grid.")
 
         self.register_buffer("starting_grid", grid)
         self.register_buffer("polar_mask", mask)
