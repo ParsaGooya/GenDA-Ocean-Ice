@@ -23,21 +23,21 @@ class Denoiserrequest:
     Latent SpatioTemporalGraphDiT input request contract.
 
     Arguments:
-        x: Input clean tensor, with shape :math:`(*, D)`.
+        x: State tensor (clean for the loss, noisy for the denoiser), with shape :math:`(*, D)`.
         sigma_t: The noise std, with shape :math:`(*, 1)`.
         date: The date tensor of the graph sequence used as a timestamp context, with shape :math:`(B, T, 4)`.
         forcing: The forcing embedding with same shape as xt.
-        kwargs: Keyword arguments passed to the backbone.
         """
     x: Tensor
     sigma_t: Tensor
     date: Tensor
     forcing: Optional[Tensor] = None
 
-    def add_noise(self):
-
-        z = torch.randn_like(self.x)
-        self.x = self.x + self.sigma_t * z
+    def add_noise(self) -> "Denoiserrequest":
+        """Return a noisy request without modifying the state or conditioning."""
+        return dataclasses.replace(
+            self, x=self.x + self.sigma_t * torch.randn_like(self.x)
+        )
 
 
 class Denoiser(nn.Module):
@@ -51,12 +51,16 @@ class Denoiser(nn.Module):
 
     Arguments:
         backbone: A noise conditional network.
+        std_data: Positive data standard deviation used for preconditioning.
     """
 
-    def __init__(self, backbone: nn.Module):
+    def __init__(self, backbone: nn.Module, std_data: float = 1.0):
         super().__init__()
 
+        if not math.isfinite(std_data) or std_data <= 0:
+            raise ValueError("std_data must be finite and positive.")
         self.backbone = backbone
+        self.std_data = float(std_data)
 
     def forward(self, input: Denoiserrequest) -> Tensor:
         r"""
@@ -68,15 +72,16 @@ class Denoiser(nn.Module):
             The denoised tensor :math:`d(x_t)`, with shape :math:`(*, D)`.
         """
 
-        c_skip = 1 / (input.sigma_t**2 + 1)
-        c_out = input.sigma_t / torch.sqrt(input.sigma_t**2 + 1)
-        c_in = 1 / torch.sqrt(input.sigma_t**2 + 1)
+        denominator = input.sigma_t**2 + self.std_data**2
+        c_skip = self.std_data**2 / denominator
+        c_out = input.sigma_t * self.std_data / torch.sqrt(denominator)
+        c_in = torch.rsqrt(denominator)
         c_noise = 1e1 * torch.log(input.sigma_t)
         c_noise = c_noise.squeeze(dim=-1)
 
-        x_out = self.backbone(c_in * input.xt, c_noise, date = input.date, f = input.forcing)
+        x_out = self.backbone(c_in * input.x, c_noise, date = input.date, f = input.forcing)
 
-        return c_skip * input.xt + c_out * x_out
+        return c_skip * input.x + c_out * x_out
 
 
 class MMPSDenoiser(nn.Module):
@@ -420,18 +425,22 @@ class DenoiserLoss(nn.Module):
         denoiser: A denoiser model :math:`d(x_t) \approx E[x | x_t]`.
     """
 
-    def __init__(self, denoiser: Denoiser, std_data: float = 1.0 ,std_min_penalty: float = 0):
+    def __init__(
+        self, denoiser: Denoiser, std_data: Optional[float] = None, std_min_penalty: float = 0
+    ):
         super().__init__()
 
         self.denoiser = denoiser
         self.std_min_penalty = std_min_penalty
-        self.std_data = std_data
+        if std_data is not None and std_data != denoiser.std_data:
+            raise ValueError("Loss std_data must match denoiser.std_data.")
+        self.std_data = denoiser.std_data
 
     def forward(self, input: Denoiserrequest) -> Tensor:
         r"""
         Arguments:
-            input: input object containing noised state and sigma_t following 
-            Denoiserrequest.
+            input: Request containing the clean target and noise standard deviation.
+                The clean request is preserved when adding noise.
 
         Returns:
             The reduced denoising loss, with shape :math:`()`.
