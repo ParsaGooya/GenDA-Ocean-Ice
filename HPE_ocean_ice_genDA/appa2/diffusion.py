@@ -26,7 +26,8 @@ class Denoiserrequest:
         x: State tensor (clean for the loss, noisy for the denoiser), with shape :math:`(*, D)`.
         sigma_t: The noise std, with shape :math:`(*, 1)`.
         date: The date tensor of the graph sequence used as a timestamp context, with shape :math:`(B, T, 4)`.
-        forcing: The forcing embedding with same shape as xt.
+        forcing: Flattened forcing embedding (B, T * N * forcing_channels),
+            aligned with the state time steps and node order.
         """
     x: Tensor
     sigma_t: Tensor
@@ -645,6 +646,7 @@ def create_denoiser(
             self_edges=self_edges,
             cross_edges=cross_edges,
             has_forcing=has_forcing,
+            forcing_channels=ae_cfg.ae.hid_channels[-1] if has_forcing else 0,
             **denoiser_cfg,
         ).to(device)
 

@@ -168,6 +168,9 @@ class SpatioTemporalGraphDiT(nn.Module):
         self_edges: Edges that connect spatially nodes of a graph , with shape :math:`(Es, 2)`.
         cross_edges: Edges that connect spatially nodes of a graph to nodes of graphs at every other time indices, with shape :math:`(Et, 2)`.
         mod_features: Number of modulation features for diffusion time.
+        has_forcing: Whether forcing conditioning is enabled.
+        forcing_channels: Channels per forcing node, independent of input_channels;
+            must be positive when forcing is enabled and zero otherwise.
         heads: The number of attention heads in the spatio-temporal attention.
         use_xfa: Whether to use xformers attention or not.
         checkpointing: Whether to checkpoint dit blocks ot not.
@@ -183,6 +186,7 @@ class SpatioTemporalGraphDiT(nn.Module):
         cross_edges: Tensor,
         mod_features: int = 256,
         has_forcing: bool = False,
+        forcing_channels: int = 0,
         heads: int = 1,
         use_xfa: bool = False,
         checkpointing: bool = False,
@@ -194,7 +198,13 @@ class SpatioTemporalGraphDiT(nn.Module):
         self.register_buffer("in_longitudes", input_grid[:, -1])
         self.input_channels = input_channels
         self.num_spatial_nodes = input_grid.shape[0]
+        if forcing_channels < 0 or (has_forcing != (forcing_channels > 0)):
+            raise ValueError(
+                "forcing_channels must be positive when has_forcing=True, "
+                "and zero otherwise."
+            )
         self.has_forcing = has_forcing
+        self.forcing_channels = forcing_channels
 
         self.blocks = nn.ModuleList([
             GraphDiTBlock(
@@ -214,9 +224,6 @@ class SpatioTemporalGraphDiT(nn.Module):
         # sine encoding for diffusion time
         self.diffusion_time_encoder = SineEncoding(features=mod_features)
 
-        forcing_channels = 0
-        if self.has_forcing:
-            forcing_channels = input_channels
         self.in_proj = nn.Linear(input_channels + forcing_channels, hidden_channels)
         self.out_proj = nn.Linear(hidden_channels, input_channels)
 
@@ -238,7 +245,8 @@ class SpatioTemporalGraphDiT(nn.Module):
             x: The input flattened graph sequence with shape :math:`(B, D)` where :math:`D = T * N * C`.
             t: The diffusion time tensor with shape :math:`()` or :math:`(B)`
             date: The date tensor of the graph sequence used as a timestamp context, with shape :math:`(B, T, 4)`.
-            f: Optional forcing embedding same shape as x.
+            f: Forcing embedding with shape (B, T * N * forcing_channels).
+                Must share the state time steps, nodes, and node order.
 
         Returns:
             The output denoised flat graph sequence with shape :math:`(B, T * N * C)`.
@@ -256,16 +264,23 @@ class SpatioTemporalGraphDiT(nn.Module):
         )
 
         if self.has_forcing:
-            assert f is not None, "The configured model required focing embedding for conditional diffusion."
-        
+            if f is None:
+                raise ValueError("Forcing embedding is required for conditional diffusion.")
+            expected_shape = (B, T * self.num_spatial_nodes * self.forcing_channels)
+            if tuple(f.shape) != expected_shape:
+                raise ValueError(
+                    f"Expected forcing shape {expected_shape}, got {tuple(f.shape)}."
+                )
             f = rearrange(
                 f,
                 "B (T N C) -> B (T N) C",
                 N=self.num_spatial_nodes,
-                C=self.input_channels,
-            ) 
-            x = torch.cat([x, f], dim = -1)  
-            
+                C=self.forcing_channels,
+            )
+            x = torch.cat([x, f], dim=-1)
+        elif f is not None:
+            raise ValueError("Forcing supplied to a model configured without forcing.")
+
         date = self.encode_date(date)
         grid = self.grid_coord[None, None, ...].repeat(B, T, 1, 1)
         context = torch.cat([date, grid], dim=-1)
