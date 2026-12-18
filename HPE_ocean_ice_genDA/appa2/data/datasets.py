@@ -740,7 +740,7 @@ class LatentBlanketDataset(Dataset):
         forcing = torch.as_tensor(self._get_file(self.forcing_path)["forcings"][select])
         if self.standardize:
             forcing = (forcing - self.forcing_mean) / self.forcing_std
-        return latent, forcing, self.dates[select]
+        return latent, self.dates[select], forcing
 
 
 def get_datasets(**kwargs) -> Tuple[ERA5Dataset, ERA5Dataset, ERA5Dataset]:
