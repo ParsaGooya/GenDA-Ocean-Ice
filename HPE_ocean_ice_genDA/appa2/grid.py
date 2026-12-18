@@ -269,19 +269,18 @@ def _wet_mask_grid(grid_name: SUPPORTED_GRIDS, wet_mask: DataArray) -> tuple[Ten
 
 
 class WetMaskSampler:
-    """Reuse a spherical nearest-neighbor index over a rectilinear wet mask."""
+    """Reuse a spherical nearest-neighbor or distance based index over a rectilinear wet mask."""
 
     def __init__(
         self, grid_name: SUPPORTED_GRIDS, wet_mask: DataArray, method: str = "nearest",
         *, ocean_coords: Optional[Tensor] = None,
     ):
-        """Build a nearest-neighbor index for wet-mask selection.
+        """Build a nearest-neighbor or distance based index for wet-mask selection.
 
-        For ``ocean_distance``, ``ocean_coords`` optionally supplies the wet
+        ``ocean_coords`` optionally supplies the wet
         native-grid coordinates as an (N, 2) tensor of latitude and longitude
-        in degrees. GraphAE supplies its wet, polar-filtered pooling keys.
+        in degrees. For instance, GraphAE supplies its wet, polar-filtered pooling keys.
         If omitted, all wet cell coordinates are read from ``wet_mask``.
-        The ``nearest`` method uses all cells in ``wet_mask``.
         """
         if method not in ("nearest", "ocean_distance"):
             raise NotImplementedError(f"Wet-mask selection method {method!r} is not implemented.")
@@ -291,13 +290,15 @@ class WetMaskSampler:
         coords, lat, lon, wet = _wet_mask_grid(grid_name, wet_mask)
         self.method = method
         self._wet = wet.flatten()
-        tree_coords = coords
-        if method == "ocean_distance":
-            tree_coords = coords[self._wet] if ocean_coords is None else ocean_coords
+        tree_coords = coords if ocean_coords is None else ocean_coords
+        if method == "ocean_distance" and ocean_coords is None:
+            tree_coords = coords[self._wet] 
         self._tree_dtype = tree_coords.dtype
         self._tree = KDTree(latlon_to_xyz(tree_coords))
 
         if grid_name in get_args(STRUCTURED_GRIDS):
+            # If the mask is regional this cell calculated the bounds to keep
+            # only a region consistent with the mask.
             # Coverage extends half a grid cell beyond the outer centers.
             self._lat_min = lat[0] - (lat[1] - lat[0]) / 2 if len(lat) > 1 else lat[0]
             self._lat_max = lat[-1] + (lat[-1] - lat[-2]) / 2 if len(lat) > 1 else lat[-1]
@@ -319,8 +320,10 @@ class WetMaskSampler:
                 raise ValueError("ocean_distance requires max_arc in (0, pi] radians.")
         coords = vertices.detach().to(device="cpu", dtype=torch.float64)
         lat, lon = coords.unbind(dim=-1)
+        ## Keep only within the masks boundaries:
         covered = (lat >= self._lat_min) & (lat <= self._lat_max)
         covered &= (lon - self._lon_min) % 360 <= self._lon_width + 1e-8
+        ####
         keep = torch.zeros(len(coords), dtype=torch.bool)
         if covered.any():
             query_coords = coords[covered].to(dtype=self._tree_dtype)
