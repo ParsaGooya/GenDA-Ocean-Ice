@@ -259,7 +259,7 @@ def train(
     model_kwargs = {}
     wet_mask_path = cfg.grids.get("wet_mask_path")
     wet_mask_variable = cfg.grids.get("wet_mask_variable", "mask")
-    wet_mask_selection = cfg.grids.get("wet_mask_selection", "nearest")
+    wet_mask_selection = cfg.grids.get("wet_mask_selection", "ocean_distance")
     previous_archive = None
     if lap > 0:
         previous_grids = OmegaConf.load(prev_runpath / "config.yaml").grids
@@ -270,7 +270,7 @@ def train(
                 for key, default in (
                     ("wet_mask_path", None),
                     ("wet_mask_variable", "mask"),
-                    ("wet_mask_selection", "nearest"),
+                    ("wet_mask_selection", "ocean_distance"),
                 )
             )
         ):
