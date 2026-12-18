@@ -8,6 +8,7 @@ from einops import rearrange
 from einops.layers.torch import Rearrange
 from torch import LongTensor, Tensor
 from torch.utils.checkpoint import checkpoint
+from typing import Optional
 
 from appa2.date import get_local_time_encoding, get_year_progress_encoding
 from appa2.grid import latlon_to_xyz
@@ -181,6 +182,7 @@ class SpatioTemporalGraphDiT(nn.Module):
         self_edges: Tensor,
         cross_edges: Tensor,
         mod_features: int = 256,
+        has_forcing: bool = False,
         heads: int = 1,
         use_xfa: bool = False,
         checkpointing: bool = False,
@@ -192,6 +194,7 @@ class SpatioTemporalGraphDiT(nn.Module):
         self.register_buffer("in_longitudes", input_grid[:, -1])
         self.input_channels = input_channels
         self.num_spatial_nodes = input_grid.shape[0]
+        self.has_forcing = has_forcing
 
         self.blocks = nn.ModuleList([
             GraphDiTBlock(
@@ -211,7 +214,10 @@ class SpatioTemporalGraphDiT(nn.Module):
         # sine encoding for diffusion time
         self.diffusion_time_encoder = SineEncoding(features=mod_features)
 
-        self.in_proj = nn.Linear(input_channels, hidden_channels)
+        forcing_channels = 0
+        if self.has_forcing:
+            forcing_channels = input_channels
+        self.in_proj = nn.Linear(input_channels + forcing_channels, hidden_channels)
         self.out_proj = nn.Linear(hidden_channels, input_channels)
 
     def description(self):
@@ -226,12 +232,13 @@ class SpatioTemporalGraphDiT(nn.Module):
 
         return date
 
-    def forward(self, x: Tensor, t: Tensor, date: Tensor):
+    def forward(self, x: Tensor, t: Tensor, date: Tensor, *, f: Optional[Tensor] = None):
         r"""
         Arguments:
             x: The input flattened graph sequence with shape :math:`(B, D)` where :math:`D = T * N * C`.
             t: The diffusion time tensor with shape :math:`()` or :math:`(B)`
             date: The date tensor of the graph sequence used as a timestamp context, with shape :math:`(B, T, 4)`.
+            f: Optional forcing embedding same shape as x.
 
         Returns:
             The output denoised flat graph sequence with shape :math:`(B, T * N * C)`.
@@ -248,6 +255,17 @@ class SpatioTemporalGraphDiT(nn.Module):
             C=self.input_channels,
         )
 
+        if self.has_forcing:
+            assert f is not None, "The configured model required focing embedding for conditional diffusion."
+        
+            f = rearrange(
+                f,
+                "B (T N C) -> B (T N) C",
+                N=self.num_spatial_nodes,
+                C=self.input_channels,
+            ) 
+            x = torch.cat([x, f], dim = -1)  
+            
         date = self.encode_date(date)
         grid = self.grid_coord[None, None, ...].repeat(B, T, 1, 1)
         context = torch.cat([date, grid], dim=-1)

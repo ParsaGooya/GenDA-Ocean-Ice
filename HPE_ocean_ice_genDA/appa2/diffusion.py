@@ -9,12 +9,35 @@ from functools import partial
 from omegaconf import DictConfig, open_dict
 from torch import Tensor
 from torch import distributed as dist
-from typing import Callable, List, Union
+from typing import Callable, List, Union, Optional
 
 from appa2.grid import Icosphere, PolarCapFilter, icosphere_nhops_edges
 from appa2.math import gmres
 from appa2.nn.sptgraph import SpatioTemporalGraphDiT
 from appa2.nn.triggers import disable_checkpointing, disable_xfa
+import dataclasses
+
+@dataclasses.dataclass
+class Denoiserrequest:
+    """
+    Latent SpatioTemporalGraphDiT input request contract.
+
+    Arguments:
+        x: Input clean tensor, with shape :math:`(*, D)`.
+        sigma_t: The noise std, with shape :math:`(*, 1)`.
+        date: The date tensor of the graph sequence used as a timestamp context, with shape :math:`(B, T, 4)`.
+        forcing: The forcing embedding with same shape as xt.
+        kwargs: Keyword arguments passed to the backbone.
+        """
+    x: Tensor
+    sigma_t: Tensor
+    date: Tensor
+    forcing: Optional[Tensor] = None
+
+    def add_noise(self):
+
+        z = torch.randn_like(self.x)
+        self.x = self.x + self.sigma_t * z
 
 
 class Denoiser(nn.Module):
@@ -35,26 +58,25 @@ class Denoiser(nn.Module):
 
         self.backbone = backbone
 
-    def forward(self, xt: Tensor, sigma_t: Tensor, **kwargs) -> Tensor:
+    def forward(self, input: Denoiserrequest) -> Tensor:
         r"""
         Arguments:
-            xt: The noisy tensor, with shape :math:`(*, D)`.
-            sigma_t: The noise std, with shape :math:`(*, 1)`.
-            kwargs: Keyword arguments passed to the backbone.
+            input: input object containing noised state and sigma_t following 
+            Denoiserrequest.
 
         Returns:
             The denoised tensor :math:`d(x_t)`, with shape :math:`(*, D)`.
         """
 
-        c_skip = 1 / (sigma_t**2 + 1)
-        c_out = sigma_t / torch.sqrt(sigma_t**2 + 1)
-        c_in = 1 / torch.sqrt(sigma_t**2 + 1)
-        c_noise = 1e1 * torch.log(sigma_t)
+        c_skip = 1 / (input.sigma_t**2 + 1)
+        c_out = input.sigma_t / torch.sqrt(input.sigma_t**2 + 1)
+        c_in = 1 / torch.sqrt(input.sigma_t**2 + 1)
+        c_noise = 1e1 * torch.log(input.sigma_t)
         c_noise = c_noise.squeeze(dim=-1)
 
-        x_out = self.backbone(c_in * xt, c_noise, **kwargs)
+        x_out = self.backbone(c_in * input.xt, c_noise, date = input.date, f = input.forcing)
 
-        return c_skip * xt + c_out * x_out
+        return c_skip * input.xt + c_out * x_out
 
 
 class MMPSDenoiser(nn.Module):
@@ -398,31 +420,27 @@ class DenoiserLoss(nn.Module):
         denoiser: A denoiser model :math:`d(x_t) \approx E[x | x_t]`.
     """
 
-    def __init__(self, denoiser: Denoiser, std_min_penalty: float = 0):
+    def __init__(self, denoiser: Denoiser, std_data: float = 1.0 ,std_min_penalty: float = 0):
         super().__init__()
 
         self.denoiser = denoiser
         self.std_min_penalty = std_min_penalty
+        self.std_data = std_data
 
-    def forward(self, x: Tensor, sigma_t: Tensor, **kwargs) -> Tensor:
+    def forward(self, input: Denoiserrequest) -> Tensor:
         r"""
         Arguments:
-            x: The clean tensor, with shape :math:`(*, D)`.
-            sigma_t: The noise std, with shape :math:`(*, 1)`.
-            kwargs: Keyword arguments passed to the denoiser.
+            input: input object containing noised state and sigma_t following 
+            Denoiserrequest.
 
         Returns:
             The reduced denoising loss, with shape :math:`()`.
         """
 
-        lmb_t = (1 / (sigma_t + self.std_min_penalty) ** 2 + 1).squeeze(-1)
-
-        z = torch.randn_like(x)
-        xt = x + sigma_t * z
-
-        dxt = self.denoiser(xt, sigma_t, **kwargs)
-
-        error = dxt - x
+        lmb_t = (1 / (input.sigma_t + self.std_min_penalty) ** 2 + 1 / (self.std_data ** 2)).squeeze(-1)
+        target = input.x
+        dxt = self.denoiser(input.add_noise())
+        error = dxt - target
 
         return torch.mean(lmb_t * torch.mean(error**2, dim=-1))
 
@@ -595,6 +613,7 @@ def create_denoiser(
     """
 
     denoiser_cfg = diffusion_cfg.backbone
+    has_forcing = ae_cfg.grids.get("forcing", None) is not None
 
     if overrides:
         with open_dict(denoiser_cfg):
@@ -616,19 +635,10 @@ def create_denoiser(
             input_channels=ae_cfg.ae.latent_channels,
             self_edges=self_edges,
             cross_edges=cross_edges,
+            has_forcing=has_forcing,
             **denoiser_cfg,
         ).to(device)
-    elif "vit" in denoiser_cfg.name:
-        from appa2.nn.vit import ViDiT
 
-        assert "cae" in ae_cfg.ae.name, f"ViDiT not compatible with {ae_cfg.ae.name}"
-
-        H, W, C = ae_cfg.ae.latent_shape
-        dit = ViDiT(
-            in_channels=C,
-            shape=(H, W),
-            **denoiser_cfg,
-        ).to(device)
     else:
         raise NotImplementedError(f"Unknown denoiser type with name {denoiser_cfg.name}")
 
