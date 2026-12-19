@@ -655,10 +655,13 @@ class LatentBlanketDataset(Dataset):
             raise ValueError("Latent dates must have columns for year, month, day, and hour.")
         if latent_shape[0] != len(self.dates):
             raise ValueError("Latent rows must match the number of dates.")
+        self.num_nodes = latent_shape[-2]
         self._latent_dim = latent_shape[-1]
 
         if self.forcing_path is not None:
             with h5py.File(self.forcing_path, "r") as file:
+                if file["forcings"].shape[-2] != self.num_nodes:
+                    raise ValueError("Forcing and latent dumps must have the same node count.")
                 if (
                     file["forcings"].shape[0] != len(self.dates)
                     or not np.array_equal(file["dates"][...], self.dates.numpy())
