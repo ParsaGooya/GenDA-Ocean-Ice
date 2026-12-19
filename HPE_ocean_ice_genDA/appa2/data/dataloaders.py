@@ -5,6 +5,7 @@ from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 from typing import Any, Optional
 from einops import rearrange
+from appa2.diffusion import Denoiserrequest, Schedule
 
 def get_dataloader(
     dataset: Dataset,
@@ -94,3 +95,27 @@ def prepare_batch(batch: tuple[torch.Tensor, ...],
     if return_target:
         return input, target, loss_mask
     return input
+
+
+
+def prepare_blanket_batch(
+    batch: tuple[torch.Tensor, ...],
+    schedule: Schedule,
+    device: torch.device | str,
+) -> Denoiserrequest:
+    """Prepare a clean training or validation blanket and sample its noise level."""
+    if len(batch) == 2:
+        latent, date = batch
+        forcing = None
+    elif len(batch) == 3:
+        latent, date, forcing = batch
+    else:
+        raise ValueError(f"Expected 2 or 3 batch tensors, got {len(batch)}")
+
+    latent = latent.flatten(1).to(device)
+    date = date.to(device)
+    if forcing is not None:
+        forcing = forcing.flatten(1).to(device)
+
+    sigma_t = schedule(torch.rand(latent.shape[0], device=device))
+    return Denoiserrequest(latent, sigma_t, date, forcing)
