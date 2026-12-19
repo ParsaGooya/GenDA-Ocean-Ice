@@ -5,18 +5,22 @@ import cloudpickle
 import os
 import re
 import wandb
-
+import itertools
+import os
+import time
+from math import ceil
+from tqdm import trange
+from omegaconf import DictConfig, OmegaConf, open_dict
 from einops import rearrange
 from functools import partial
-from omegaconf import DictConfig, open_dict
 from pathlib import Path
-
+import matplotlib.pyplot as plt
 import appa2
 
 from appa2.config import PATH_AE
 from appa2.config.hydra import compose
 from appa2.data.const import GLORYS_DATASET_DATES_TRAINING, GLORYS_DATASET_DATES_VALIDATION
-from appa2.data.dataloaders import get_dataloader
+from appa2.data.dataloaders import get_dataloader, prepare_blanket_batch
 from appa2.data.datasets import LatentBlanketDataset
 from appa2.diagnostics.plots import plot_image_grid, plot_spheres_grid
 from appa2.diffusion import DenoiserLoss, create_denoiser, create_schedule, get_latent_grid
@@ -42,18 +46,10 @@ def train(
         fork_lap: If starting from a checkpoint, the lap to fork from.
         lap: The current lap number.
     """
-    import itertools
-    import matplotlib.pyplot as plt
-    import os
-    import time
+
     import torch
     import torch.distributed as dist
-
-    from math import ceil
-    from omegaconf import OmegaConf
     from torch.amp.grad_scaler import GradScaler
-    from tqdm import trange
-
     # Parallelism
     dist.init_process_group(backend="nccl")
     rank = dist.get_rank()
@@ -78,11 +74,22 @@ def train(
     )
 
     # Data
+    has_forcing = ae_cfg.grids.get("forcing", None) is not None
     latent_folder = PATH_AE / cfg.ae_run / "latents" / cfg.latent_dump
     latent_data = latent_folder / cfg.latent_data
     assert (
         latent_data.exists()
     ), "Latent data must exist. Run experiments/autoencoder/dump.py to generate it."
+
+    forcing_data = None
+    if has_forcing:
+        if cfg.get("forcing_data") is None:
+            raise ValueError("Specify forcing_data for the configured AE.")
+        forcing_data = latent_folder / cfg.forcing_data
+        assert (
+            forcing_data.exists()
+        ), "Forcing latent data must exist. Run experiments/autoencoder/dump.py to generate it."
+
     if "inject_ae_noise" in cfg.train and cfg.train.inject_ae_noise:
         noise_level = ae_cfg.ae.noise_level
     else:
@@ -97,6 +104,7 @@ def train(
             standardize=cfg.train.standardize,
             stride=cfg.train.blanket_dt,
             noise_level=noise_level,
+            forcing_path=forcing_data
         )
         for start_date, end_date in (GLORYS_DATASET_DATES_TRAINING, GLORYS_DATASET_DATES_VALIDATION)
     )
@@ -104,6 +112,7 @@ def train(
     dataloader_params = dict(
         batch_size=cfg.train.batch_element_per_gpu,
         num_workers=cfg.train.num_workers,
+        prefetch_factor=cfg.train.get("prefetch_factor"),
         rank=rank,
         world_size=world_size,
     )
@@ -126,12 +135,9 @@ def train(
         0, len(valid_dataset) - 1, n_quant_valid_samples_pad
     ).int()
 
-    if "graph" in cfg.backbone.name:
-        grid = get_latent_grid(ae_cfg)
-        x, y, z = latlon_to_xyz(grid).unbind(-1)
-    else:
-        grid = None
-        x, y, z = None, None, None
+
+    grid = get_latent_grid(ae_cfg)
+    x, y, z = latlon_to_xyz(grid).unbind(-1)
 
     schedule = create_schedule(cfg.train, device=device)
 
@@ -268,19 +274,17 @@ def train(
             return
 
         for acc_step in range(grad_acc_steps):
-            data, context = next(train_iter)
-            data = data.flatten(1).to(device)
-            context = context.to(device)
-            sigma_t = schedule(torch.rand(data.shape[0]).to(data))
+            batch = next(train_iter)
+            request = prepare_blanket_batch(batch, schedule, device)
 
             # Forward
             with torch.autocast(device_type="cuda", dtype=precision):
                 if acc_step + 1 == grad_acc_steps:
                     # Only synchronize the last step
-                    loss = model_loss(data, sigma_t, date=context)
+                    loss = model_loss(request)
                 else:
                     with model.no_sync():
-                        loss = model_loss(data, sigma_t, date=context)
+                        loss = model_loss(request)
 
             # Backward
             if acc_step + 1 == grad_acc_steps:
@@ -294,6 +298,8 @@ def train(
 
             losses.append(loss.detach())
 
+            del request, batch, loss
+
         scheduler.step()
 
         count_log_train += cfg.train.batch_size_per_step
@@ -306,8 +312,10 @@ def train(
             logs["train/samples_seen"] = cfg.train.batch_size_per_step * (step + 1)
             logs["train/update_steps_done"] = step + 1
 
-        # Logging
-        if cfg.train.log_interval <= count_log_train:
+        # Decide before either counter is reset.
+        log_train = count_log_train >= cfg.train.log_interval
+        log_valid = count_log_val >= cfg.valid.log_interval
+        if log_train:
             losses = torch.stack(losses)
             grads = torch.stack(grads)
 
@@ -331,7 +339,7 @@ def train(
                 logs["train/lr"] = optimizer.param_groups[0]["lr"]
 
         # Validation
-        if cfg.valid.log_interval <= count_log_val:
+        if log_valid:
             with torch.no_grad():
                 model.eval()
 
@@ -343,38 +351,38 @@ def train(
                 #   For each date, generate n_valid_samples_per_date samples
                 #   conditioned on that time of the year and plot them
                 #   alongside ground truth at the same date.
+                # Keep only plotted channels between samples and across ranks.
+                channels = torch.linspace(
+                    0, train_dataset.get_dim() - 1, cfg.valid.n_valid_channels
+                ).long()
+                channel_indices = channels.to(device)
                 snapshots = []
                 dates = []
                 samples_per_gpu = n_valid_dates_pad // world_size
                 start_idx = rank * samples_per_gpu
                 for idx in valid_dates_indices[start_idx : start_idx + samples_per_gpu]:
-                    gt, context = valid_dataset[idx]
-                    gt, context = gt[None], context[None]
-                    context = context.cuda()
-
-                    conditioned_denoiser = partial(denoise, date=context)
+                    gt, date, *extra = valid_dataset[idx]
+                    gt = gt[None].to(device)
+                    date = date[None].to(device)
+                    forcing = extra[0].reshape(1, -1).to(device) if extra else None
                     sampler = DDIMSampler(
-                        denoiser=conditioned_denoiser,
+                        denoiser=denoise,
                         steps=cfg.valid.denoising_steps,
                         schedule=schedule,
                     )
-
-                    generated_samples = [gt.cuda()]
+                    sigma_max = schedule.sigma_tmax().to(device)
+                    generated_samples = [gt.index_select(-1, channel_indices)]
 
                     for _ in range(cfg.valid.n_valid_samples_per_date):
-                        sampled_state = sampler(
-                            sampler.schedule(torch.ones(1).cuda())
-                            * torch.randn(
-                                1, cfg.train.blanket_size * torch.tensor(gt.shape[-2:]).prod()
-                            ).cuda()
-                        ).reshape((-1, cfg.train.blanket_size, *gt.shape[-2:]))
+                        x1 = sigma_max * torch.randn_like(gt.flatten(1))
+                        sampled_state = sampler(x1, date=date, forcing=forcing).reshape_as(gt)
+                        generated_samples.append(sampled_state.index_select(-1, channel_indices))
+                        del sampled_state, x1
 
-                        generated_samples.append(sampled_state)
+                    snapshots.append(torch.cat(generated_samples))
+                    dates.append(date)
 
-                    generated_samples = torch.cat(generated_samples)
-
-                    snapshots.append(generated_samples)
-                    dates.append(context)
+                    del gt, forcing, extra, date, generated_samples
 
                 snapshots = torch.stack(snapshots)
                 dates = torch.cat(dates)
@@ -388,9 +396,6 @@ def train(
                 dist.gather(dates, dates_list, dst=0)
 
                 if rank == 0:
-                    num_channels = cfg.valid.n_valid_channels
-                    channels = torch.linspace(0, train_dataset.get_dim() - 1, num_channels).int()
-
                     # Move to CPU
                     snapshots_list = [snapshots.cpu() for snapshots in snapshots_list]
                     dates_list = [dates.cpu() for dates in dates_list]
@@ -400,41 +405,23 @@ def train(
                     row_titles = ["GT"] + ["Sample"] * cfg.valid.n_valid_samples_per_date
 
                     for i, (valid_blankets, date) in enumerate(zip(snapshots_list, dates_list)):
-                        valid_blankets = valid_blankets.cpu()  #  [n_dates, blanket_size, N, c]
-                        date = date.cpu()
-
-                        for channel_id in channels:
-                            valid_blankets_c = valid_blankets[..., channel_id]
+                        for position, channel_id in enumerate(channels.tolist()):
+                            valid_blankets_c = valid_blankets[..., position]
                             vmin = valid_blankets_c[0].min().item()
                             vmax = valid_blankets_c[0].max().item()
-                            if "graph" in cfg.backbone.name:
-                                fig = plot_spheres_grid(
-                                    blankets=valid_blankets_c,
-                                    date=date,
-                                    coordinates=(x, y, z),
-                                    vmin=vmin,
-                                    vmax=vmax,
-                                    row_titles=row_titles,
-                                )
-                            else:
-                                H, W = model.module.shape
-                                B, K = valid_blankets_c.shape[:2]
-                                valid_blankets_c = rearrange(
-                                    valid_blankets_c, "B K (H W) -> (B K) H W", H=H, W=W
-                                )
-                                fig = plot_image_grid(
-                                    valid_blankets_c,
-                                    shape=(B, K),
-                                    vmin=vmin,
-                                    vmax=vmax,  # ADD x_titles ?
-                                    fontsize=24,
-                                    tex_font=False,
-                                )
+                            fig = plot_spheres_grid(
+                                blankets=valid_blankets_c,
+                                date=date,
+                                coordinates=(x, y, z),
+                                vmin=vmin,
+                                vmax=vmax,
+                                row_titles=row_titles,
+                            )
 
                             logs[f"valid/snapshot_{i}/channel_{channel_id}"] = wandb.Image(fig)
                             plt.close()
 
-                del snapshots, dates, snapshots_list, dates_list, generated_samples
+                del snapshots, dates, snapshots_list, dates_list, channel_indices
                 torch.cuda.empty_cache()
 
                 # Quantitative validation
@@ -443,18 +430,12 @@ def train(
                 for idx in valid_quant_indices[
                     samples_per_gpu * rank : samples_per_gpu * (rank + 1)
                 ]:
-                    data, context = valid_dataset[idx]
-                    data = data[None]
-                    context = context[None]
-
-                    data = data.flatten(1).to(device)
-                    context = context.to(device)
-                    sigma_t = schedule(torch.rand(data.shape[0]).to(data))
+                    batch = tuple(t[None] for t in valid_dataset[idx])
+                    request = prepare_blanket_batch(batch, schedule, device)
                     with torch.autocast(device_type="cuda", dtype=precision):
-                        loss = model_loss(data, sigma_t, date=context)
+                        loss = model_loss(request)
                     valid_losses.append(loss)
-
-                    del context, data, sigma_t
+                    del request, batch, loss
 
                 valid_losses = torch.stack(valid_losses)
                 if rank == 0:
@@ -505,14 +486,14 @@ def train(
 
             count_log_save = 0
 
-        if cfg.valid.log_interval <= count_log_val or cfg.train.log_interval <= count_log_train:
-            if cfg.train.log_interval <= count_log_train:
-                count_log_train = 0
-                losses = []
-                grads = []
+        if log_train:
+            count_log_train = 0
+            losses = []
+            grads = []
             if rank == 0:
                 update_steps.set_postfix(loss=logs["train/losses/mean"])
-                run.log(logs, step=step)
+        if rank == 0 and (log_train or log_valid):
+            run.log(logs, step=step)
 
     if rank == 0:
         run.finish()
