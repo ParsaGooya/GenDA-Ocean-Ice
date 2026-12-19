@@ -11,7 +11,7 @@ from torch import Tensor
 from torch import distributed as dist
 from typing import Callable, List, Union, Optional
 
-from appa2.grid import Icosphere, PolarCapFilter, icosphere_nhops_edges
+from appa2.grid import icosphere_nhops_edges
 from appa2.math import gmres
 from appa2.nn.sptgraph import SpatioTemporalGraphDiT
 from appa2.nn.triggers import disable_checkpointing, disable_xfa
@@ -590,21 +590,10 @@ def create_schedule(
     ).to(device)
 
 
-def get_latent_grid(ae_cfg: DictConfig) -> Tensor:
-    """Rebuild the graph AE's final mesh in latent dump node order."""
-    ae = ae_cfg.ae
-    bands = ae.get("polar_cap_filter_longitude_bands")
-    latitudes = ae.get("polar_cap_filter_min_latitudes")
-    polar_filter = None
-    if bands is not None and latitudes is not None:
-        polar_filter = PolarCapFilter(longitude_bands=bands, min_latitudes=latitudes)
-    grid, _ = Icosphere(ae.ico_divisions[-1]).get_graph(polar_cap_filter=polar_filter)
-    return grid
-
-
 def create_denoiser(
     diffusion_cfg: DictConfig,
     ae_cfg: DictConfig,
+    grid: Tensor,
     distributed: bool = False,
     device: str = "cuda",
     overrides: dict = None,
@@ -614,6 +603,7 @@ def create_denoiser(
     Arguments:
         diffusion_cfg: Diffusion configuration.
         ae_cfg: Autoencoder configuration.
+        grid: CPU (N, 2) latitude-longitude coordinates from the archived GraphAE.
         distributed: Whether to use distributed data parallel.
         device: Device to use.
         overrides: Optional overrides for the score network configuration.
@@ -631,8 +621,6 @@ def create_denoiser(
                 denoiser_cfg[k] = overrides[k]
 
     if "graphdit" in denoiser_cfg.name:
-        grid = get_latent_grid(ae_cfg)
-
         if denoiser_cfg.self_attention_hops is None or denoiser_cfg.cross_attention_hops is None:
             self_edges = None
             cross_edges = None
