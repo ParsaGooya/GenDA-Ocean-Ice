@@ -550,8 +550,13 @@ class GraphAE(nn.Module):
         self.noise_level = noise_level
 
     @property
+    def latent_grid(self) -> Tensor:
+        """Final (N, 2) latitude-longitude coordinates in latent node order."""
+        return self.icosphere_graphs[-1][0]
+
+    @property
     def latent_shape(self) -> Tuple[int, int]:
-        num_nodes = self.icosphere_graphs[-1][0].shape[0]
+        num_nodes = self.latent_grid.shape[0]
         latent_channels = self.encoder[-1].out_features
 
         return num_nodes, latent_channels
