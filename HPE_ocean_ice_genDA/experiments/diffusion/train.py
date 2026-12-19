@@ -65,6 +65,17 @@ def load_latent_grid(archive: Path, num_nodes: int, device) -> Tensor:
     return grid.cpu()
 
 
+def validation_indices(size: int, count: int, rank: int, world_size: int) -> list[int]:
+    """Select evenly spaced blanket starts, then pad and split in gather order."""
+    if size < 1 or count < 1:
+        raise ValueError("Validation requires at least one available blanket and one sample.")
+    # Integer spacing includes both endpoints for count > 1 and selects zero for count == 1.
+    indices = [i * (size - 1) // max(count - 1, 1) for i in range(count)]
+    indices.extend([indices[-1]] * (-count % world_size))
+    per_rank = len(indices) // world_size
+    return indices[rank * per_rank : (rank + 1) * per_rank]
+
+
 def log_snapshots_plots(
     logs: dict,
     snapshots: Tensor,
@@ -182,17 +193,12 @@ def train(
         **dataloader_params,
     )
 
-    # Pad number of validation samples to be divisible by world_size
     n_valid_dates = cfg.valid.n_valid_dates
-    n_valid_dates_pad = n_valid_dates + (-n_valid_dates) % world_size
-    valid_dates_indices = torch.linspace(0, len(valid_dataset) - 1, n_valid_dates_pad).int()
-
-    # TODO: Batch?
     n_quant_valid_samples = cfg.valid.n_valid_samples
-    n_quant_valid_samples_pad = n_quant_valid_samples + (-n_quant_valid_samples) % world_size
-    valid_quant_indices = torch.linspace(
-        0, len(valid_dataset) - 1, n_quant_valid_samples_pad
-    ).int()
+    valid_dates_indices = validation_indices(len(valid_dataset), n_valid_dates, rank, world_size)
+    valid_quant_indices = validation_indices(
+        len(valid_dataset), n_quant_valid_samples, rank, world_size
+    )
 
     if valid_dataset.num_nodes != train_dataset.num_nodes:
         raise ValueError("Training and validation dumps must have the same node count.")
@@ -421,9 +427,7 @@ def train(
                 channel_indices = channels.to(device)
                 snapshots = []
                 dates = []
-                samples_per_gpu = n_valid_dates_pad // world_size
-                start_idx = rank * samples_per_gpu
-                for idx in valid_dates_indices[start_idx : start_idx + samples_per_gpu]:
+                for idx in valid_dates_indices:
                     gt, date, *extra = valid_dataset[idx]
                     gt = gt[None].to(device)
                     date = date[None].to(device)
@@ -478,10 +482,7 @@ def train(
 
                 # Quantitative validation
                 valid_losses = []
-                samples_per_gpu = n_quant_valid_samples_pad // world_size
-                for idx in valid_quant_indices[
-                    samples_per_gpu * rank : samples_per_gpu * (rank + 1)
-                ]:
+                for idx in valid_quant_indices:
                     batch = tuple(t[None] for t in valid_dataset[idx])
                     request = prepare_blanket_batch(batch, schedule, device)
                     with torch.autocast(device_type="cuda", dtype=precision):
@@ -497,7 +498,7 @@ def train(
                 dist.gather(valid_losses, losses_list, dst=0)
 
                 if rank == 0:
-                    valid_losses = torch.cat(losses_list).cpu()
+                    valid_losses = torch.cat(losses_list)[:n_quant_valid_samples].cpu()
                     logs["valid/losses/mean"] = valid_losses.mean().item()
                     logs["valid/losses/std"] = valid_losses.std(unbiased=False).item()
 
