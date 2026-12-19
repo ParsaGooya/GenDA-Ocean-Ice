@@ -23,13 +23,46 @@ from appa2.data.const import GLORYS_DATASET_DATES_TRAINING, GLORYS_DATASET_DATES
 from appa2.data.dataloaders import get_dataloader, prepare_blanket_batch
 from appa2.data.datasets import LatentBlanketDataset
 from appa2.diagnostics.plots import plot_spheres_grid
-from appa2.diffusion import DenoiserLoss, create_denoiser, create_schedule, get_latent_grid
+from appa2.diffusion import DenoiserLoss, create_denoiser, create_schedule
 from appa2.grid import latlon_to_xyz
 from appa2.optim import get_optimizer, safe_gd_step
 from appa2.sampling import DDIMSampler
-from appa2.save import safe_load, safe_save
+from appa2.save import load_auto_encoder, safe_load, safe_save
 
 cloudpickle.register_pickle_by_value(appa2)
+
+
+def load_latent_grid(archive: Path, num_nodes: int, device) -> Tensor:
+    """Load the archived AE once and distribute its grid via NCCL."""
+    import torch
+    import torch.distributed as dist
+
+    grid = torch.empty((num_nodes, 2), dtype=torch.float32, device=device)
+    ready = torch.zeros(1, dtype=torch.int32, device=device)
+    if dist.get_rank() == 0:
+        try:
+            ae = load_auto_encoder(archive, model_name="model", device="cpu", eval_mode=True)
+            coordinates = ae.latent_grid
+            del ae
+            if coordinates.shape != grid.shape:
+                raise ValueError(
+                    f"AE grid shape {tuple(coordinates.shape)} does not match "
+                    f"the training dump's expected shape {tuple(grid.shape)}."
+                )
+            grid.copy_(coordinates)
+            del coordinates
+            ready.fill_(1)
+        except Exception:
+            # Release waiting ranks if the archive is missing or incompatible.
+            dist.broadcast(ready, src=0)
+            raise
+
+    dist.broadcast(ready, src=0)
+    if not ready.item():
+        raise RuntimeError(f"Rank 0 failed to load the latent grid from {archive}.")
+    dist.broadcast(grid, src=0)
+    # Graph edge construction uses a CPU KDTree.
+    return grid.cpu()
 
 
 def log_snapshots_plots(
@@ -95,14 +128,12 @@ def train(
     assert cfg.ae_run is not None, "Autoencoder run id and lap must be specified."
     assert cfg.latent_dump is not None, "Latent dump id must be specified."
 
-    ae_cfg = compose(
-        config_file=PATH_AE / cfg.ae_run / "config.yaml",
-    )
-
-    # Data
-    has_forcing = ae_cfg.grids.get("forcing", None) is not None
+    # Use the configuration archived with the exact checkpoint that produced the dump.
     dump_root = PATH_AE / cfg.ae_run / "latents"
     latent_folder = dump_root / cfg.latent_dump
+    archive = latent_folder / "ae"
+    ae_cfg = compose(config_file=archive / "config.yaml")
+    has_forcing = ae_cfg.grids.get("forcing", None) is not None
     valid_folder = dump_root / (cfg.get("valid_latent_dump") or cfg.latent_dump)
     if has_forcing and not cfg.get("forcing_data"):
         raise ValueError("Specify forcing_data for the configured AE.")
@@ -163,9 +194,11 @@ def train(
         0, len(valid_dataset) - 1, n_quant_valid_samples_pad
     ).int()
 
-
-    grid = get_latent_grid(ae_cfg)
-    x, y, z = latlon_to_xyz(grid).unbind(-1)
+    if valid_dataset.num_nodes != train_dataset.num_nodes:
+        raise ValueError("Training and validation dumps must have the same node count.")
+    grid = load_latent_grid(archive, train_dataset.num_nodes, device)
+    if rank == 0:
+        x, y, z = latlon_to_xyz(grid).unbind(-1)
 
     schedule = create_schedule(cfg.train, device=device)
 
@@ -175,10 +208,12 @@ def train(
     denoise = create_denoiser(
         diffusion_cfg=cfg,
         ae_cfg=ae_cfg,
+        grid=grid,
         distributed=True,
         device=device,
     )
 
+    del grid, ae_cfg
     model = denoise.backbone
     model_loss = DenoiserLoss(denoise, std_min_penalty=cfg.loss.sigma_min_penalty).to(device)
 
