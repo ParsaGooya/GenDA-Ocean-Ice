@@ -5,14 +5,14 @@ import torch.nn as nn
 
 from abc import abstractmethod
 from torch import Tensor
-from typing import Callable
+from typing import Callable, Optional
 
-from appa2.diffusion import Schedule
+from appa2.diffusion import Denoiserrequest, Schedule
 from appa2.math import gauss_legendre
 
 
 class Sampler(nn.Module):
-    r"""Base class for samplers, implementing the init API but leaving the forward to be implemetned by subclasses.
+    r"""Base class for samplers, implementing the init API but leaving the forward to be implemented by subclasses.
 
     .. math:: x_s = x_t - \tau (x_t - d(x_t)) + \sigma_s \sqrt{\tau} \epsilon
 
@@ -26,7 +26,7 @@ class Sampler(nn.Module):
 
     def __init__(
         self,
-        denoiser: Callable[[Tensor, Tensor], Tensor],
+        denoiser: Callable[[Denoiserrequest], Tensor],
         schedule: Schedule,
         steps: int = 256,
         *args,
@@ -38,11 +38,21 @@ class Sampler(nn.Module):
         self.schedule = schedule
         self.steps = steps
 
+    def _denoise(
+        self, x: Tensor, sigma_t: Tensor, date: Tensor, forcing: Optional[Tensor]
+    ) -> Tensor:
+        """Broadcast the shared sampling noise level across the batch."""
+        return self.denoiser(Denoiserrequest(x, sigma_t.expand(x.shape[0], 1), date, forcing))
+
     @abstractmethod
-    def forward(self, x1: Tensor) -> Tensor:
+    def forward(
+        self, x1: Tensor, date: Tensor, forcing: Optional[Tensor] = None
+    ) -> Tensor:
         r"""
         Arguments:
-            x1: A noise tensor from :math:`p(x_1)`, with shape :math:`(*, D)`.
+            x1: A noise tensor from :math:`p(x_1)`, with shape (B, D).
+            date: Timestamps of shape (B, T, 4).
+            forcing: Optional flattened, clean forcing aligned with x1.
 
         Returns:
             A data tensor from :math:`p(x_0 | x_1)`, with shape :math:`(*, D)`.
@@ -66,7 +76,7 @@ class DDPMSampler(Sampler):
 
     def __init__(
         self,
-        denoiser: Callable[[Tensor, Tensor], Tensor],
+        denoiser: Callable[[Denoiserrequest], Tensor],
         schedule: nn.Module = None,
         steps: int = 256,
         silent: bool = True,
@@ -75,33 +85,39 @@ class DDPMSampler(Sampler):
 
         self.silent = silent
 
-    def forward(self, x1: Tensor) -> Tensor:
+    def forward(
+        self, x1: Tensor, date: Tensor, forcing: Optional[Tensor] = None
+    ) -> Tensor:
         r"""
         Arguments:
-            x1: A noise tensor from :math:`p(x_1)`, with shape :math:`(*, D)`.
+            x1: A noise tensor from :math:`p(x_1)`, with shape (B, D).
+            date: Timestamps of shape (B, T, 4).
+            forcing: Optional flattened, clean forcing aligned with x1.
 
         Returns:
             A data tensor from :math:`p(x_0 | x_1)`, with shape :math:`(*, D)`.
         """
 
-        dt = torch.as_tensor(1 / self.steps, device=x1.device)
-        time = torch.linspace(self.schedule.t_max, dt, self.steps, device=x1.device)
+        time = torch.linspace(self.schedule.t_max, 0, self.steps + 1, device=x1.device)
 
         xt = x1
-        for i, t in enumerate(time):
-            xt = self.step(xt, t, t - dt)
+        for i, t in enumerate(time[:-1]):
+            xt = self.step(xt, t, time[i + 1], date, forcing)
 
             if not self.silent:
                 print(f"Diffusion step {i + 1}/{self.steps} done.", flush=True)
 
         return xt
 
-    def step(self, xt: Tensor, t: Tensor, s: Tensor) -> Tensor:
+    def step(
+        self, xt: Tensor, t: Tensor, s: Tensor, date: Tensor, forcing: Optional[Tensor] = None
+    ) -> Tensor:
         sigma_s, sigma_t = self.schedule(s), self.schedule(t)
         tau = 1 - (sigma_s / sigma_t) ** 2
         eps = torch.randn_like(xt)
 
-        return xt - tau * (xt - self.denoiser(xt, sigma_t)) + sigma_s * torch.sqrt(tau) * eps
+        x_hat = self._denoise(xt, sigma_t, date, forcing)
+        return xt - tau * (xt - x_hat) + sigma_s * torch.sqrt(tau) * eps
 
 
 class DDIMSampler(DDPMSampler):
@@ -116,12 +132,15 @@ class DDIMSampler(DDPMSampler):
 
     """
 
-    def step(self, xt: Tensor, t: Tensor, s: Tensor) -> Tensor:
+    def step(
+        self, xt: Tensor, t: Tensor, s: Tensor, date: Tensor, forcing: Optional[Tensor] = None
+    ) -> Tensor:
         sigma_s, sigma_t = self.schedule(s), self.schedule(t)
 
-        return xt - (1 - sigma_s / sigma_t) * (xt - self.denoiser(xt, sigma_t))
+        x_hat = self._denoise(xt, sigma_t, date, forcing)
+        return xt - (1 - sigma_s / sigma_t) * (xt - x_hat)
 
-
+#### NOT CHECKED NEEDS CHECKING ####
 class RewindDDIMSampler(DDIMSampler):
     r"""DDIM sampler for the reverse SDE with forward jumps.
 
@@ -139,24 +158,23 @@ class RewindDDIMSampler(DDIMSampler):
         self.jump = jump
 
     @torch.no_grad()
-    def forward(self, x1: Tensor, **kwargs) -> Tensor:
+    def forward(
+        self, x1: Tensor, date: Tensor, forcing: Optional[Tensor] = None
+    ) -> Tensor:
         x_t = x1
 
-        dt = torch.as_tensor(1 / self.steps, device=x1.device)
-
-        for i, t in enumerate(torch.linspace(1, dt, self.steps)):
-            kmax = min(self.rewind_after, int(t / dt))
-            s = t - kmax * dt
-
+        time = torch.linspace(self.schedule.t_max, 0, self.steps + 1, device=x1.device)
+        for i, t in enumerate(time[:-1]):
+            end = min(i + self.rewind_after, self.steps)
             if self.jump:
-                x_s = self.step(x_t, t, s, **kwargs)
+                x_s = self.step(x_t, t, time[end], date, forcing)
             else:
                 x_s = x_t
-                for ti in torch.linspace(t, s + dt, kmax, device=x1.device):
-                    x_s = self.step(x_s, ti, ti - dt, **kwargs)
+                for j in range(i, end):
+                    x_s = self.step(x_s, time[j], time[j + 1], date, forcing)
 
-            sigma_s = self.schedule(s)
-            sigma_t = self.schedule(t - dt)
+            sigma_s = self.schedule(time[end])
+            sigma_t = self.schedule(time[i + 1])
 
             B = torch.sqrt(sigma_t**2 - sigma_s**2)
             x_t = x_s + B * torch.randn_like(x_s)
@@ -188,7 +206,7 @@ class LMSSampler(Sampler):
 
     def __init__(
         self,
-        denoiser: Callable[[Tensor, Tensor], Tensor],
+        denoiser: Callable[[Denoiserrequest], Tensor],
         schedule: nn.Module = None,
         steps: int = 256,
         order: int = 3,
@@ -230,7 +248,9 @@ class LMSSampler(Sampler):
         return cj
 
     @torch.no_grad()
-    def forward(self, x1: Tensor, **kwargs) -> Tensor:
+    def forward(
+        self, x1: Tensor, date: Tensor, forcing: Optional[Tensor] = None
+    ) -> Tensor:
         # Ok to go to 0 because enumerate(time[:-1])
         time = torch.linspace(self.schedule.t_max, 0, self.steps + 1, device=x1.device)
 
@@ -242,7 +262,7 @@ class LMSSampler(Sampler):
         derivatives = []
 
         for i, sigma_t in enumerate(sigmas[:-1]):
-            q_t = self.denoiser(xt, sigma_t, **kwargs)
+            q_t = self._denoise(xt, sigma_t, date, forcing)
             z_t = (xt - q_t) / sigma_t
 
             derivatives.append(z_t)
@@ -264,7 +284,7 @@ class LMSSampler(Sampler):
 
         return x0
 
-
+#### NOT CHECKED NEEDS CHECKING ####
 class PCSampler(DDPMSampler):
     r"""Creates a predictor-corrector (PC) sampler.
 
@@ -281,7 +301,7 @@ class PCSampler(DDPMSampler):
 
     def __init__(
         self,
-        denoiser: Callable[[Tensor, Tensor], Tensor],
+        denoiser: Callable[[Denoiserrequest], Tensor],
         schedule: nn.Module = None,
         steps: int = 256,
         corrections: int = 1,
@@ -295,13 +315,15 @@ class PCSampler(DDPMSampler):
 
         self.register_buffer("delta", torch.as_tensor(delta))
 
-    def step(self, x_t: Tensor, t: Tensor, s: Tensor, **kwargs) -> Tensor:
+    def step(
+        self, x_t: Tensor, t: Tensor, s: Tensor, date: Tensor, forcing: Optional[Tensor] = None
+    ) -> Tensor:
         sigma_s = self.schedule(s)
         sigma_t = self.schedule(t)
 
         # Corrector
         for _ in range(self.corrections):
-            x_hat = self.denoiser(x_t, sigma_t, **kwargs)
+            x_hat = self._denoise(x_t, sigma_t, date, forcing)
             x_t = (
                 x_t
                 + self.delta * (x_hat - x_t)
@@ -309,7 +331,7 @@ class PCSampler(DDPMSampler):
             )
 
         # Predictor
-        x_hat = self.denoiser(x_t, sigma_t, **kwargs)
+        x_hat = self._denoise(x_t, sigma_t, date, forcing)
         x_s = x_hat + sigma_s / sigma_t * (x_t - x_hat)
 
         return x_s
