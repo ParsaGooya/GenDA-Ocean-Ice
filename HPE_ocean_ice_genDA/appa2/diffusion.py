@@ -11,7 +11,7 @@ from torch import Tensor
 from torch import distributed as dist
 from typing import Callable, List, Union, Optional
 
-from appa2.grid import icosphere_nhops_edges
+from appa2.grid import Icosphere, create_edges
 from appa2.math import gmres
 from appa2.nn.sptgraph import SpatioTemporalGraphDiT
 from appa2.nn.triggers import disable_checkpointing, disable_xfa
@@ -625,8 +625,15 @@ def create_denoiser(
             self_edges = None
             cross_edges = None
         else:
-            self_edges = icosphere_nhops_edges(grid, grid, denoiser_cfg.self_attention_hops)
-            cross_edges = icosphere_nhops_edges(grid, grid, denoiser_cfg.cross_attention_hops)
+            # Measure hops on the full sphere so masked boundaries cannot inflate the radii.
+            sphere = Icosphere(ae_cfg.ae.ico_divisions[-1])
+            self_edges = create_edges(
+                grid, grid, max_arc=sphere.get_hop_radius(n_hops=denoiser_cfg.self_attention_hops)
+            )
+            cross_edges = create_edges(
+                grid, grid, max_arc=sphere.get_hop_radius(n_hops=denoiser_cfg.cross_attention_hops)
+            )
+            del sphere
 
         dit = SpatioTemporalGraphDiT(
             input_grid=grid,

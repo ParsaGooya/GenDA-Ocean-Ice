@@ -558,23 +558,23 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("overrides", nargs="*", type=str, help="Hydra overrides.")
     parser.add_argument("--cpus-per-gpu", type=int, default=8, help="Number of CPU cores per GPU.")
-    parser.add_argument("--gpus", type=int, default=8, help="Total number of GPUs.")
+    parser.add_argument("--gpus", type=int, default=4, help="Total number of GPUs.")
     parser.add_argument(
         "--nodes",
         type=int,
         default=None,
         help="Enforces a number of nodes. Useful to avoid needing full nodes.",
     )
-    parser.add_argument("--ram", type=str, default="60GB", help="Amount of RAM per GPU.")
-    parser.add_argument("--time", type=str, default="2-00:00:00", help="Time limit.")
+    parser.add_argument("--ram", type=str, default="120GB", help="Amount of RAM per GPU.")
+    parser.add_argument("--time", type=str, default="12:00:00", help="Time limit.")
     parser.add_argument(
         "--partition",
         type=str,
-        default="gpu",
+        default="parry",
         help="Slurm partition.",
     )
     parser.add_argument("--lap-start", type=int, default=0, help="Lap number to start from.")
-    parser.add_argument("--laps", type=int, default=2, help="Maximum number of laps to perform.")
+    parser.add_argument("--laps", type=int, default=1, help="Maximum number of laps to perform.")
     parser.add_argument(
         "--fork", type=str, default=None, help="Restart the a given runid/lap with a new id."
     )
@@ -619,15 +619,15 @@ if __name__ == "__main__":
         overrides=args.overrides,
     )
 
-    if args.nodes is not None:
-        assert args.gpus % args.nodes == 0, "Number of GPUs must be divisible by number of nodes."
-
-        num_nodes = args.nodes
-        num_gpus = args.gpus // num_nodes
-    else:
-        gpu_per_nodes = 8 if args.partition == "ia" else 4  # gpu
-        num_nodes = args.gpus // gpu_per_nodes if args.gpus >= gpu_per_nodes else 1
-        num_gpus = min(args.gpus, gpu_per_nodes)  # Local number of GPUs.
+    gpus_per_node = 8 if args.partition == "ia" else 4
+    if args.gpus < 1 or (args.nodes is not None and args.nodes < 1):
+        parser.error("--gpus and --nodes must be positive.")
+    num_nodes = args.nodes or ceil(args.gpus / gpus_per_node)
+    if args.gpus % num_nodes:
+        parser.error("GPUs must divide evenly across nodes. Specify a compatible --nodes value.")
+    num_gpus = args.gpus // num_nodes
+    if num_gpus > gpus_per_node:
+        parser.error(f"At most {gpus_per_node} GPUs per node are supported on {args.partition}.")
 
     match = re.match(r"(\d+)([A-Za-z]+)", args.ram)
     ram_amount, unit = int(match.group(1)) * num_gpus, match.group(2)
@@ -650,7 +650,7 @@ if __name__ == "__main__":
             ram=ram,
             time=args.time,
             partition=args.partition,
-            account=cfg.slurm_account,
+            **({"account": cfg.slurm_account} if cfg.slurm_account else {}),
             array=range(lap_start, lap_start + args.laps),
             array_throttle=1,
         ),
