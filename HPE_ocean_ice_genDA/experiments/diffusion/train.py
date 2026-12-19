@@ -75,38 +75,40 @@ def train(
 
     # Data
     has_forcing = ae_cfg.grids.get("forcing", None) is not None
-    latent_folder = PATH_AE / cfg.ae_run / "latents" / cfg.latent_dump
-    latent_data = latent_folder / cfg.latent_data
-    assert (
-        latent_data.exists()
-    ), "Latent data must exist. Run experiments/autoencoder/dump.py to generate it."
+    dump_root = PATH_AE / cfg.ae_run / "latents"
+    latent_folder = dump_root / cfg.latent_dump
+    valid_folder = dump_root / (cfg.get("valid_latent_dump") or cfg.latent_dump)
+    if has_forcing and not cfg.get("forcing_data"):
+        raise ValueError("Specify forcing_data for the configured AE.")
 
-    forcing_data = None
-    if has_forcing:
-        if cfg.get("forcing_data") is None:
-            raise ValueError("Specify forcing_data for the configured AE.")
-        forcing_data = latent_folder / cfg.forcing_data
-        assert (
-            forcing_data.exists()
-        ), "Forcing latent data must exist. Run experiments/autoencoder/dump.py to generate it."
+    def make_dataset(split, folder, latent_name, forcing_name, dates):
+        latent_path = folder / latent_name
+        forcing_path = folder / forcing_name if has_forcing else None
+        for path in (latent_path, forcing_path):
+            if path is not None and not path.is_file():
+                raise FileNotFoundError(f"Missing {split} dump file: {path}")
 
-    if "inject_ae_noise" in cfg.train and cfg.train.inject_ae_noise:
-        noise_level = ae_cfg.ae.noise_level
-    else:
-        noise_level = 0.0
-
-    train_dataset, valid_dataset = (
-        LatentBlanketDataset(
-            latent_data,
-            start_date,
-            end_date,
-            cfg.train.blanket_size,
+        return LatentBlanketDataset(
+            latent_path,
+            *dates,
+            blanket_size=cfg.train.blanket_size,
             standardize=cfg.train.standardize,
             stride=cfg.train.blanket_dt,
-            noise_level=noise_level,
-            forcing_path=forcing_data
+            noise_level=ae_cfg.ae.noise_level if cfg.train.get("inject_ae_noise") else 0.0,
+            forcing_path=forcing_path,
+            stats_path=latent_folder / "stats.pth",
         )
-        for start_date, end_date in (GLORYS_DATASET_DATES_TRAINING, GLORYS_DATASET_DATES_VALIDATION)
+
+    train_dataset = make_dataset(
+        "training", latent_folder, cfg.latent_data, cfg.get("forcing_data"),
+        GLORYS_DATASET_DATES_TRAINING,
+    )
+    valid_dataset = make_dataset(
+        "validation",
+        valid_folder,
+        cfg.get("valid_latent_data") or cfg.latent_data,
+        cfg.get("valid_forcing_data") or cfg.get("forcing_data"),
+        GLORYS_DATASET_DATES_VALIDATION,
     )
 
     dataloader_params = dict(

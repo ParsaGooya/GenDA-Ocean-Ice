@@ -610,11 +610,13 @@ class StructuredGridDataset2(StructuredGridDataset):
 class LatentBlanketDataset(Dataset):
     """Read aligned blankets from daily HDF5 latent and optional forcing dumps.
 
-    Each sample is (latent, forcing, dates) with a forcing file and
+    Each sample is (latent, dates, forcing) with a forcing file and
     (latent, dates) otherwise.
     Set stride to the spacing in daily rows and noise_level to the standard
     deviation of Gaussian noise added to the state before standardization.
     The split endpoints are inclusive YYYY-MM-DD dates.
+    stats_path defaults to stats.pth alongside the latent file. For separate
+    validation dumps, pass the training statistics here.
     """
 
     def __init__(
@@ -628,6 +630,7 @@ class LatentBlanketDataset(Dataset):
         noise_level: float = 0.0,
         *,
         forcing_path: Optional[Path] = None,
+        stats_path: Optional[Path] = None,
     ):
         super().__init__()
 
@@ -670,7 +673,7 @@ class LatentBlanketDataset(Dataset):
         self.latent_mean = self.latent_std = None
         self.forcing_mean = self.forcing_std = None
         if standardize:
-            stats_path = self.latents_folder / "stats.pth"
+            stats_path = Path(stats_path) if stats_path is not None else self.latents_folder / "stats.pth"
             if not stats_path.exists():
                 raise ValueError(f"Statistics are not computed: {stats_path}")
             stats = safe_load(stats_path)
