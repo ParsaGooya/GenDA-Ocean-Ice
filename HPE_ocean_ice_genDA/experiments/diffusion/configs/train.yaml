@@ -42,6 +42,13 @@ ae_run: ???
 # ID of the latent data dump (e.g., k3j4l2fz)
 latent_dump: ???
 latent_data: "glorys-latents.h5"
+forcing_data: "era5-forcings.h5"
+
+# Each null field inherits the corresponding training dump ID or filename.
+# Validation always uses the training dump's stats.pth when standardized.
+valid_latent_dump: null
+valid_latent_data: null
+valid_forcing_data: null
 
 slurm_account: null
 wandb_entity: Ocean_Ice_GenDA
