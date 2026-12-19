@@ -159,9 +159,9 @@ def train(
         channel_by_name["ice_mask"] = len(snapshot_channels)
     lnum_samples = [
         None,
-        # Pad the number of samples to be divisible by the world size
+        # Keep quantitative padding, but select snapshot dates before sampler padding.
         n_valid_samples + (-n_valid_samples) % world_size,
-        n_snapshots + (-n_snapshots) % world_size,
+        n_snapshots,
     ]
 
 
@@ -221,6 +221,7 @@ def train(
             num_workers=cfg.train.num_workers,
             prefetch_factor=cfg.train.get("prefetch_factor"),
             shuffle=shuffle,
+            drop_last_ddp=dataset is not datasets[2],  # Repeat indices only for snapshots.
             rank=rank,
             world_size=world_size,
         )
@@ -699,7 +700,7 @@ def train(
                                 idx
                             ].item()
 
-                    # Order snapshot gt/pred pairs by date and take n_snapshots first ones.
+                    # Remove dates repeated by DistributedSampler and restore chronological order.
                     snapshot_candidates = torch.cat(snapshots_list).cpu()
                     del snapshots_list
                     dates = torch.cat(dates_list).cpu()
@@ -709,8 +710,11 @@ def train(
                         f"{date[0]:04d}/{date[1]:02d}/{date[2]:02d} {date[3]:02d}h"
                         for date in dates
                     ]
-                    selected = sorted(range(len(dates)), key=dates.__getitem__)[:n_snapshots]
-                    dates = [dates[index] for index in selected]
+                    first_by_date = {}
+                    for index, date in enumerate(dates):
+                        first_by_date.setdefault(date, index)
+                    dates = sorted(first_by_date)
+                    selected = [first_by_date[date] for date in dates]
                     snapshots = snapshot_candidates[selected]
                     del snapshot_candidates
                     origin = "lower" if data_configs.grid in ("glorys", "glorys_25") else None
