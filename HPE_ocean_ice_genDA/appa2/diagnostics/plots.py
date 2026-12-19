@@ -20,48 +20,61 @@ def plot_spheres_grid(
     vmin: Optional[Union[List[float], float]] = None,
     vmax: Optional[Union[List[float], float]] = None,
     row_titles: Optional[List[str]] = None,
-):
-    r"""Plot sampled blankets on a grid.
+    plot_error: bool = True,
+    elev: float = 90,
+    azim: float = -50,
+) -> Figure:
+    """Plot one reference blanket followed by sampled blankets on a sphere.
 
-    Arguments:
-        blankets: The blanket tensor, with shape :math:`(batch, blanket_size, N)`.
-        date: The date tensor, with shape :math:`(batch, blanket_size, 4)`. (year, month, day, hour)
-        coordinates: A tuple of coordinate tensors, with shape :math:`(3, N)`. (x, y, z)
-        cmap: The colormap shared for each plot. Defaults to 'jet'.
-        figsize: The size of a figure cell. Defaults to 3.
-        vmin: The minimum value of the colormap. If a list, it should have the same length as the number of images.
-        vmax: The maximum value of the colormap. If a list, it should have the same length as the number of images.
-        row_titles: List of titles written on the left of each row. Defaults to None.
-
-    Returns:
-        The figure containing the differents blankets in the specified grid.
+    blankets has shape (rows, time, nodes), date has shape (time, 4), and
+    coordinates contains the x, y, z vectors. Supply one title per input row.
+    vmin and vmax may be scalars or lists in row-major order for the input panels.
+    With plot_error, append one reference-minus-sample row per sample, sharing
+    a symmetric color scale across all difference panels.
+    elev and azim are camera angles in degrees. At elev=90 the North Pole
+    is centered and the azim meridian runs from the pole toward the bottom.
     """
-
-    B, blanket_size = blankets.shape[:2]
+    rows, blanket_size = blankets.shape[:2]
     x, y, z = coordinates
+    # Equal, symmetric limits keep the pole centered even on a filtered mesh.
+    radius = max(x.abs().max().item(), y.abs().max().item()) or 1.0
+    if row_titles is None:
+        row_titles = ["GT"] + [f"Sample {i}" for i in range(1, rows)]
+    if len(row_titles) != rows:
+        raise ValueError("Expected one title per input blanket.")
 
-    fig = plt.figure(figsize=(figsize * blanket_size, figsize * B))
+    titles = list(row_titles)
+    if plot_error and rows > 1:
+        errors = blankets[:1] - blankets[1:]
+        finite = errors[torch.isfinite(errors)]
+        limit = (finite.abs().max().item() if finite.numel() else 0.0) or 1.0
+        titles.extend(f"{titles[0]} − {title}" for title in row_titles[1:])
+
+    fig = plt.figure(figsize=(figsize * blanket_size, figsize * len(titles)))
     fig.suptitle(format_blanket_date(date))
-    plt.tight_layout()
-    subplot_idx = 1
-    for j in range(B):
+    for j, title in enumerate(titles):
         for k in range(blanket_size):
+            index = j * blanket_size + k
             ax = fig.add_subplot(
-                B,
-                blanket_size,
-                subplot_idx,
-                projection="3d",
-                elev=53,
-                azim=9,
+                len(titles), blanket_size, index + 1, projection="3d", elev=elev, azim=azim
             )
-            ax.scatter(x, y, z, c=blankets[j, k], cmap=cmap, vmin=vmin, vmax=vmax, s=0.5)
+            if j < rows:
+                lower = vmin[index] if isinstance(vmin, list) else vmin
+                upper = vmax[index] if isinstance(vmax, list) else vmax
+                ax.scatter(x, y, z, c=blankets[j, k], cmap=cmap, vmin=lower, vmax=upper, s=0.5)
+            else:
+                ax.scatter(
+                    x, y, z, c=errors[j - rows, k], cmap="RdBu_r", vmin=-limit, vmax=limit, s=0.5
+                )
+            ax.set_xlim(-radius, radius)
+            ax.set_ylim(-radius, radius)
             ax.set_axis_off()
 
             if k == 0:
                 ax.text2D(
                     0,
                     0.475,
-                    row_titles[j],
+                    title,
                     transform=ax.transAxes,
                     rotation=90,
                     fontsize=15,
@@ -69,8 +82,7 @@ def plot_spheres_grid(
                     verticalalignment="center",
                 )
 
-            subplot_idx += 1
-
+    fig.tight_layout()
     return fig
 
 

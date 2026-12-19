@@ -11,7 +11,7 @@ import time
 from math import ceil
 from tqdm import trange
 from omegaconf import DictConfig, OmegaConf, open_dict
-from einops import rearrange
+from torch import Tensor
 from functools import partial
 from pathlib import Path
 import matplotlib.pyplot as plt
@@ -22,7 +22,7 @@ from appa2.config.hydra import compose
 from appa2.data.const import GLORYS_DATASET_DATES_TRAINING, GLORYS_DATASET_DATES_VALIDATION
 from appa2.data.dataloaders import get_dataloader, prepare_blanket_batch
 from appa2.data.datasets import LatentBlanketDataset
-from appa2.diagnostics.plots import plot_image_grid, plot_spheres_grid
+from appa2.diagnostics.plots import plot_spheres_grid
 from appa2.diffusion import DenoiserLoss, create_denoiser, create_schedule, get_latent_grid
 from appa2.grid import latlon_to_xyz
 from appa2.optim import get_optimizer, safe_gd_step
@@ -30,6 +30,32 @@ from appa2.sampling import DDIMSampler
 from appa2.save import safe_load, safe_save
 
 cloudpickle.register_pickle_by_value(appa2)
+
+
+def log_snapshots_plots(
+    logs: dict,
+    snapshots: Tensor,
+    dates: Tensor,
+    channels: list[int],
+    coordinates: tuple[Tensor, Tensor, Tensor],
+    plot_error: bool = True,
+) -> None:
+    """Log (dates, GT + samples, time, nodes, selected channels) by original channel ID."""
+    for i, (blankets, date) in enumerate(zip(snapshots, dates)):
+        for position, channel_id in enumerate(channels):
+            panels = blankets[..., position]
+            fig = plot_spheres_grid(
+                blankets=panels,
+                date=date,
+                coordinates=coordinates,
+                vmin=panels[0].min().item(),
+                vmax=panels[0].max().item(),
+                plot_error=plot_error,
+            )
+            try:
+                logs[f"valid/snapshot_{i}/channel_{channel_id}"] = wandb.Image(fig)
+            finally:
+                plt.close(fig)
 
 
 def train(
@@ -404,24 +430,13 @@ def train(
 
                     snapshots_list = torch.cat(snapshots_list)[:n_valid_dates]
                     dates_list = torch.cat(dates_list)[:n_valid_dates]
-                    row_titles = ["GT"] + ["Sample"] * cfg.valid.n_valid_samples_per_date
-
-                    for i, (valid_blankets, date) in enumerate(zip(snapshots_list, dates_list)):
-                        for position, channel_id in enumerate(channels.tolist()):
-                            valid_blankets_c = valid_blankets[..., position]
-                            vmin = valid_blankets_c[0].min().item()
-                            vmax = valid_blankets_c[0].max().item()
-                            fig = plot_spheres_grid(
-                                blankets=valid_blankets_c,
-                                date=date,
-                                coordinates=(x, y, z),
-                                vmin=vmin,
-                                vmax=vmax,
-                                row_titles=row_titles,
-                            )
-
-                            logs[f"valid/snapshot_{i}/channel_{channel_id}"] = wandb.Image(fig)
-                            plt.close()
+                    log_snapshots_plots(
+                        logs=logs,
+                        snapshots=snapshots_list,
+                        dates=dates_list,
+                        channels=channels.tolist(),
+                        coordinates=(x, y, z),
+                    )
 
                 del snapshots, dates, snapshots_list, dates_list, channel_indices
                 torch.cuda.empty_cache()
