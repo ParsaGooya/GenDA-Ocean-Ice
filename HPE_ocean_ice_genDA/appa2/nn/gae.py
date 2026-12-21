@@ -12,7 +12,7 @@ from appa2.date import get_local_time_encoding, get_year_progress_encoding
 from appa2.grid import (
     create_edges,
     Icosphere,
-    create_original_grid,
+    OriginalGrid,
     latlon_to_xyz,
     PolarCapFilter,
     SUPPORTED_GRIDS,
@@ -304,8 +304,8 @@ class GraphAE(nn.Module):
             ]
 
         # Regional meshes used by attention.
-        grid, mask, full_grid = create_original_grid(
-            starting_grid, polar_cap_filter=self.polar_cap_filter, wet_mask=wet_mask, return_full_grid=True,
+        grid, mask, full_grid = OriginalGrid(starting_grid).get_coords(
+            polar_cap_filter=self.polar_cap_filter, wet_mask=wet_mask, return_full_grid=True,
         )
         wet_sampler = (
             WetMaskSampler(
@@ -399,8 +399,8 @@ class GraphAE(nn.Module):
                 raise ValueError("A polar starting grid requires a polar forcing grid.")
             if forcing_pooling_area is None:
                 raise ValueError("forcing_pooling_area is required when forcing_grid is set.")
-            forcing_coords, forcing_mask = create_original_grid(
-                forcing_grid, polar_cap_filter=self.polar_cap_filter
+            forcing_coords, forcing_mask = OriginalGrid(forcing_grid).get_coords(
+                polar_cap_filter=self.polar_cap_filter
             )
             self.forcing_encoder = ForcingEncoder(
                 forcing_coords, forcing_mask,
