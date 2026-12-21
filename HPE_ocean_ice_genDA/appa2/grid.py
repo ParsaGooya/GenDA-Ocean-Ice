@@ -1,6 +1,7 @@
 r"""Grid and mesh helpers."""
 
 import math
+from abc import ABC, abstractmethod
 import torch
 from xarray import DataArray
 
@@ -10,7 +11,7 @@ from typing import Final, Optional, Sequence, Literal, get_args
 
 
 
-SUPPORTED_GRIDS = Literal["n_320", "glorys_25", "era5", "riops"]
+SUPPORTED_GRIDS = Literal["n_320", "N_320", "glorys", "glorys_25", "era5", "riops"]
 POLAR_GRIDS = Literal["riops", "glorys_25", "era5"]
 STRUCTURED_GRIDS = Literal["glorys_25", "era5"]
 GLORYS_MIN_LAT: Final[float] = 24.5
@@ -201,51 +202,71 @@ def create_ORG(N: int) -> Tensor:
     return torch.concatenate(vertices)
 
 
-def create_N320() -> Tensor:
-    r"""Creates the N320 reduced Gaussian grid.
+class BaseGrid(ABC):
+    """Native grid geometry in degrees."""
 
-    Returns:
-        The N320 vertices, with shape :math:(721 \times 1440, 2). A point is a latitude-longitude pair.
-    """
+    @property
+    @abstractmethod
+    def resolution(self) -> float:
+        """Nominal latitude spacing in degrees."""
 
-    lat = torch.linspace(90, -90, 721)
-    lon = torch.linspace(0, 360 - 360 / 1440, 1440)
-    lon[720:] = lon[720:] - 360
-    coord = torch.cartesian_prod(lat, lon)
-
-    return coord
-
-def create_era5_025(min_lat: float = -90.0) -> Tensor:
-    """Create regular ERA5 0.25° vertices at or north of min_lat.
-
-    Latitude increases from south to north, and longitude increases from
-    -180° to 179.75° within each latitude row.
-    """
-    if not -90 <= min_lat <= 90:
-        raise ValueError("min_lat must be between -90 and 90 degrees.")
-
-    lat = torch.linspace(-90, 90, 721)
-    lat = lat[lat >= min_lat]
-    lon = torch.linspace(-180, 179.75, 1440)
-
-    return torch.cartesian_prod(lat, lon)
+    @abstractmethod
+    def get_coords(self) -> Tensor:
+        """Return (latitude, longitude) pairs in native node order."""
 
 
-def create_glorys(
-    min_lat: float = GLORYS_MIN_LAT,
-    subsample: int = 1,
-) -> Tensor:
-    """Create GLORYS vertices in ascending latitude with the given grid stride."""
-    if not -80 <= min_lat <= 90:
-        raise ValueError("min_lat must be between -80 and 90 degrees.")
-    if isinstance(subsample, bool) or not isinstance(subsample, int) or subsample < 1:
-        raise ValueError("subsample must be a positive integer.")
+class N320Grid(BaseGrid):
+    """Legacy 0.25° grid with descending latitude and longitude starting at zero."""
 
-    lat = -80 + torch.arange(0, 2041, subsample, dtype=torch.float64) / 12
-    lat = lat[lat >= min_lat]
-    lon = -180 + torch.arange(0, 4320, subsample, dtype=torch.float64) / 12
+    @property
+    def resolution(self) -> float:
+        return 0.25
 
-    return torch.cartesian_prod(lat, lon).float()
+    def get_coords(self) -> Tensor:
+        lat = torch.linspace(90, -90, 721)
+        lon = torch.linspace(0, 360 - 360 / 1440, 1440)
+        lon[720:] = lon[720:] - 360
+        return torch.cartesian_prod(lat, lon)
+
+
+class ERA5Grid(BaseGrid):
+    """Regular ERA5 grid in ascending latitude and longitude order."""
+
+    def __init__(self, min_lat: float = -90.0):
+        if not -90 <= min_lat <= 90:
+            raise ValueError("min_lat must be between -90 and 90 degrees.")
+        self.min_lat = min_lat
+
+    @property
+    def resolution(self) -> float:
+        return 0.25
+
+    def get_coords(self) -> Tensor:
+        lat = torch.linspace(-90, 90, 721)
+        lon = torch.linspace(-180, 179.75, 1440)
+        return torch.cartesian_prod(lat[lat >= self.min_lat], lon)
+
+
+class GlorysGrid(BaseGrid):
+    """GLORYS grid with a common stride along both axes."""
+
+    def __init__(self, min_lat: float = GLORYS_MIN_LAT, subsample: int = 1):
+        if not -80 <= min_lat <= 90:
+            raise ValueError("min_lat must be between -80 and 90 degrees.")
+        if isinstance(subsample, bool) or not isinstance(subsample, int) or subsample < 1:
+            raise ValueError("subsample must be a positive integer.")
+        self.min_lat = min_lat
+        self.subsample = subsample
+
+    @property
+    def resolution(self) -> float:
+        return self.subsample / 12
+
+    def get_coords(self) -> Tensor:
+        lat = -80 + torch.arange(0, 2041, self.subsample, dtype=torch.float64) / 12
+        lon = -180 + torch.arange(0, 4320, self.subsample, dtype=torch.float64) / 12
+        return torch.cartesian_prod(lat[lat >= self.min_lat], lon).float()
+
 
 def _wet_mask_grid(grid_name: SUPPORTED_GRIDS, wet_mask: DataArray) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Return paired coordinates, sorted axes, and wet flags."""
@@ -277,7 +298,7 @@ class WetMaskSampler:
     ):
         """Sample the combined mask on full_grid or measure distance to full_grid[mask].
 
-        ocean_coords is the already filtered grid returned by create_original_grid.
+        ocean_coords is the already filtered grid returned by OriginalGrid.get_coords.
         Both coordinate tensors contain latitude and longitude in degrees.
         """
         if method not in ("nearest", "ocean_distance"):
@@ -330,35 +351,44 @@ class WetMaskSampler:
         return keep.to(vertices.device)
 
 
-def create_original_grid(
-        grid_name: SUPPORTED_GRIDS,
+class OriginalGrid:
+    """Select a native grid and apply optional filters in native node order."""
+
+    def __init__(self, grid_name: SUPPORTED_GRIDS):
+        self.grid_name = grid_name
+        self.grid: BaseGrid
+        if grid_name in ("N_320", "n_320"):
+            self.grid = N320Grid()
+        elif grid_name == "glorys":
+            self.grid = GlorysGrid()
+        elif grid_name == "glorys_25":
+            self.grid = GlorysGrid(GLORYS_25_MIN_LAT, subsample=3)
+        elif grid_name == "era5":
+            self.grid = ERA5Grid(ERA5_MIN_LAT)
+        elif grid_name == "riops":
+            raise NotImplementedError()
+        else:
+            raise ValueError(f"Unsupported grid {grid_name!r}.")
+
+    @property
+    def resolution(self) -> float:
+        return self.grid.resolution
+
+    def get_coords(
+        self,
         polar_cap_filter: Optional[PolarCapFilter] = None,
         wet_mask: Optional[DataArray] = None,
         *, return_full_grid: bool = False,
     ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
         """Return retained coordinates, the native-order mask and optionally the full grid."""
 
-        if grid_name == "N_320":
-            coord = create_N320()
-        elif grid_name == "glorys":
-            coord = create_glorys(GLORYS_MIN_LAT)
-        elif grid_name == "glorys_25":
-            coord = create_glorys(GLORYS_25_MIN_LAT, subsample=3)
-        elif grid_name == "era5":
-            coord = create_era5_025(ERA5_MIN_LAT)
-        elif grid_name == "riops":
-            raise NotImplementedError()
-        else:
-            raise ValueError(
-                f"Unsupported grid {grid_name}. Supported grids are 'N_320', 'glorys', 'riops'."
-            )
-
+        coord = self.grid.get_coords()
         mask = (
             polar_cap_filter(coord) if polar_cap_filter is not None
             else torch.ones(len(coord), dtype=torch.bool)
         )
         if wet_mask is not None:
-            mask_coords, _, _, wet = _wet_mask_grid(grid_name, wet_mask)
+            mask_coords, _, _, wet = _wet_mask_grid(self.grid_name, wet_mask)
             mask_coords = mask_coords.to(coord)
             if mask_coords.shape != coord.shape or not torch.allclose(
                 mask_coords, coord, atol=1e-4, rtol=0,
@@ -534,6 +564,11 @@ class Icosphere:
     def num_vertices(self) -> int:
         """Number of vertices on the full sphere."""
         return self.vertices.shape[0]
+
+    @property
+    def resolution(self) -> float:
+        """Nominal angular spacing in degrees from mean full-sphere area per vertex."""
+        return math.degrees(math.sqrt(4 * math.pi / self.num_vertices))
 
     def get_wet_mask(
         self,
