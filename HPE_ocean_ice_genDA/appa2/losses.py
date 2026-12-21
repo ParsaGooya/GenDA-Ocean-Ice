@@ -10,7 +10,7 @@ from torch import Tensor, nn
 
 from appa2.data.const import GLORYS_DEPTH_LEVELS
 from appa2.data.transforms import StandardizeTransform
-from appa2.grid import SUPPORTED_GRIDS, STRUCTURED_GRIDS, create_original_grid
+from appa2.grid import SUPPORTED_GRIDS, STRUCTURED_GRIDS, OriginalGrid
 
 
 class AELossOutput(NamedTuple):
@@ -36,14 +36,14 @@ def get_area_weights(grid: SUPPORTED_GRIDS) -> Tensor:
     Expects input coords of shape (N,2) being latitude and longitude per node.
 
     Appropriate for regular, equally spaced latitude/longitude grids such as
-    create_N320() and create_glorys(). This helper does not infer grid type.
+    N320Grid.get_coords() and GlorysGrid.get_coords(). This helper does not infer grid type.
     For ORG, curvilinear riops or other unequal grids, supply actual cell areas
     to get_weights instead. No normalization or artificial pole offset is used.
     """
     if grid in ['riops']:
         raise NotImplementedError
     else:
-        coords, _ =  create_original_grid(grid)
+        coords, _ = OriginalGrid(grid).get_coords()
         # Double precision avoids negative float32 cosine values at the poles.
         areas = torch.deg2rad(coords[:, 0].double()).cos().clamp_min(0)
         areas = torch.where(coords[:, 0].abs() == 90, 0., areas)
@@ -86,7 +86,7 @@ def get_weights(
     Areas, variable weights and vertical factors are multiplied without global
     normalization; AELoss normalizes over included weights at runtime.
     """
-    coords, _ = create_original_grid(grid)
+    coords, _ = OriginalGrid(grid).get_coords()
     device, n = coords.device, len(coords)
 
     ns, nd = len(surface_variables), len(depth_variables)
