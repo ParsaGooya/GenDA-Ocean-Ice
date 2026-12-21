@@ -304,13 +304,12 @@ class GraphAE(nn.Module):
             ]
 
         # Regional meshes used by attention.
-        grid, mask = create_original_grid(
-            starting_grid, polar_cap_filter=self.polar_cap_filter, wet_mask=wet_mask,
+        grid, mask, full_grid = create_original_grid(
+            starting_grid, polar_cap_filter=self.polar_cap_filter, wet_mask=wet_mask, return_full_grid=True,
         )
         wet_sampler = (
             WetMaskSampler(
-                starting_grid, wet_mask, method=wet_mask_selection,
-                ocean_coords=grid if wet_mask_selection == "ocean_distance" else None,
+                starting_grid, full_grid=full_grid, ocean_coords=grid, mask=mask, method=wet_mask_selection,
             )
             if wet_mask is not None else None
         )
@@ -320,7 +319,7 @@ class GraphAE(nn.Module):
         self.icosphere_graphs = [
             sphere.get_graph(
                 polar_cap_filter=self.polar_cap_filter,
-                wet_mask=wet_sampler,
+                wet_mask_sampler=wet_sampler,
                 max_arc=pool_args[level]["max_arc"] if use_ocean_distance else None,
             )
             for level, sphere in enumerate(icospheres)
