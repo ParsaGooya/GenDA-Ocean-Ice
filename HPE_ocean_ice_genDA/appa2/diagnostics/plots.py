@@ -212,7 +212,7 @@ class HorizontalGradientMagnitude:
     """Compute snapshot gradient magnitudes in field units per grid cell.
 
     Coordinates are flattened (latitude, longitude) pairs in latitude-major
-    order, as returned by create_original_grid without a polar cap filter.
+    order, as returned by OriginalGrid.get_coords without a polar cap filter.
     """
 
     def __init__(self, grid: str, coords: Tensor):
