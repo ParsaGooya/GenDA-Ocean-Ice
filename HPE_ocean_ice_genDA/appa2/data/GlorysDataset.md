@@ -6,7 +6,7 @@ The dataset retains metadata and file locations during initialization. Physical
 field values are loaded only when a sample is requested. State, context, and
 forcing tensors use `(time, channels, latitude, longitude)`; the DataLoader adds
 a leading batch dimension. Flattening latitude/longitude makes longitude vary
-fastest, matching `create_glorys()` node order when coordinate values/order agree.
+fastest, matching `GlorysGrid.get_coords()` node order when coordinate values/order agree.
 
 | Attribute | Type | Purpose |
 |---|---|---|
