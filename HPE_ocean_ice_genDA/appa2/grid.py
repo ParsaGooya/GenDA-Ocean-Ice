@@ -589,7 +589,8 @@ class Icosphere:
     def get_wet_mask_radius(self, pooling_radius: float) -> float:
         """Return half the larger of the pooling radius and nominal spacing, in radians."""
         resolution = math.radians(self.resolution)
-        return max(pooling_radius / 2, resolution / 2)
+        # return max(pooling_radius / 2, resolution / 2)
+        return pooling_radius
 
     def get_wet_mask(
         self,
