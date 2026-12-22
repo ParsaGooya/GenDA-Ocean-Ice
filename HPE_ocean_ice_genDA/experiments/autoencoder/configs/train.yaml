@@ -12,7 +12,8 @@ grids:
   forcing: era5
   wet_mask_path: null
   wet_mask_variable: "mask"
-  wet_mask_selection: ocean_distance  # or ocean_distance, using each level's pooling radius
+  wet_mask_selection: ocean_distance  # or nearest
+  distance_based_masking: false  # Extend the native grid inland by one spacing with ocean_distance.
 
 
 train:

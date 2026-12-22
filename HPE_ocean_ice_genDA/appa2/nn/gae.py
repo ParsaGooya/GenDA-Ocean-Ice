@@ -204,6 +204,7 @@ class GraphAE(nn.Module):
         ico_divisions: Number of icosahedron subdivisions for each intermediate resolution.
         self_attention_blocks: Number of self-attention blocks at each intermediate resolution.
         pooling_area: Number of surface per point used for pooling at each intermediate resolution.
+        distance_based_masking: Extend the native ocean_distance graph inland by one grid spacing.
         use_hop_pooling: Whether to use hop for pooling area.
         self_attention_hops: Number of hops for self-attention at each intermediate level. If not specified, use multi-mesh attention.
         saturation: Saturation function used for latent regularization. Either softclip, softclip2, tanh or asinh.
@@ -248,6 +249,7 @@ class GraphAE(nn.Module):
         forcing_latent_injection: str = "both", # "encoder", "decoder", "both" 
         wet_mask: Optional[DataArray] = None,
         wet_mask_selection: str = "nearest",
+        distance_based_masking: bool = False,
         **kwargs,
     ):
         super().__init__()
@@ -304,7 +306,8 @@ class GraphAE(nn.Module):
             ]
 
         # Regional meshes used by attention.
-        grid, mask, full_grid = OriginalGrid(starting_grid).get_coords(
+        native_grid = OriginalGrid(starting_grid)
+        grid, mask, full_grid = native_grid.get_coords(
             polar_cap_filter=self.polar_cap_filter, wet_mask=wet_mask, return_full_grid=True,
         )
         wet_sampler = (
@@ -329,6 +332,9 @@ class GraphAE(nn.Module):
         if wet_sampler is not None and len(grid) == 0:
             raise ValueError("The wet mask leaves an empty native grid.")
 
+        # Extend only after sampling the icospheres from the strictly wet grid.
+        if distance_based_masking and use_ocean_distance:
+            grid, mask = native_grid.extend_inland(full_grid, mask, wet_sampler, self.polar_cap_filter)
         self.register_buffer("starting_grid", grid)
         self.register_buffer("polar_mask", mask)
 
@@ -656,7 +662,7 @@ class GraphAE(nn.Module):
     def _encode(self, x, t, c, forcing_features, 
                 *, forcing_latent: Optional[Tensor] = None):
         # Compose context as timestamp features and given physical context
-        x = x[..., self.polar_mask, :] ##PG: If a polar cap fileter is used, the input shape will be different from the output shape. This is to ensure that the input shape is consistent with the output shape.
+        x = x[..., self.polar_mask, :]
         t = self.encode_date(t)
         if c is not None:
             c = c[..., self.polar_mask, :]

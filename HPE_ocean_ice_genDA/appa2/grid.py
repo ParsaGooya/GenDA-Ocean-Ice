@@ -400,6 +400,22 @@ class OriginalGrid:
             return coord[mask], mask, coord
         return coord[mask], mask
 
+    def extend_inland(
+        self, full_grid: Tensor, wet_mask: Tensor, sampler: WetMaskSampler,
+        polar_cap_filter: Optional[PolarCapFilter] = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Include dry nodes within one native spacing of polar-filtered ocean nodes."""
+        if sampler.method != "ocean_distance":
+            raise ValueError("Inland extension requires ocean_distance sampling.")
+        candidates = ~wet_mask
+        if polar_cap_filter is not None:
+            candidates &= polar_cap_filter(full_grid)
+        retained = wet_mask.clone()
+        # Allow for float32 roundoff in the spherical coordinates at exactly one spacing.
+        radius = math.radians(self.resolution) + 4 * torch.finfo(full_grid.dtype).eps
+        retained[candidates] = sampler(full_grid[candidates], max_arc=radius)
+        return full_grid[retained], retained
+
 
 def _project(v):
     r"""Projects a vertex onto the unit sphere.
