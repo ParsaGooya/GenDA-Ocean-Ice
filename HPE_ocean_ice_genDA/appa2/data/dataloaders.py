@@ -2,7 +2,7 @@ r"""Data loaders."""
 
 import torch
 from torch.utils.data import DataLoader, Dataset
-from torch.utils.data.distributed import DistributedSampler
+from appa2.checkpoint import ResumableSampler
 from typing import Any, Optional
 from einops import rearrange
 from appa2.diffusion import Denoiserrequest, Schedule
@@ -39,7 +39,7 @@ def get_dataloader(
     if rank is None:
         sampler = None
     else:
-        sampler = DistributedSampler(
+        sampler = ResumableSampler(
             dataset=dataset,
             drop_last=drop_last_ddp,
             shuffle=shuffle,

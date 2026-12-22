@@ -8,6 +8,7 @@ from omegaconf import OmegaConf, open_dict
 from pathlib import Path
 from typing import Union, get_args
 
+from appa2.checkpoint import atomic_save, has_checkpoint, load_latest
 from appa2.grid import STRUCTURED_GRIDS, SUPPORTED_GRIDS
 from appa2.nn.cae import ConvAE, conv_ae
 from appa2.nn.gae import GraphAE
@@ -90,7 +91,10 @@ def archive_auto_encoder(source: Path, destination: Path, checkpoint: str) -> No
     destination.mkdir(parents=True, exist_ok=True)
     if mask_archive:
         shutil.copy2(source / mask_archive, destination / mask_archive)
-    shutil.copy2(source / f"{checkpoint}.pth", destination / "model.pth")
+    if checkpoint == "model_last" and has_checkpoint(source):
+        atomic_save(load_latest(source / "checkpoint_last.pth")["model"], destination / "model.pth")
+    else:
+        shutil.copy2(source / f"{checkpoint}.pth", destination / "model.pth")
     shutil.copy2(source / "config.yaml", destination / "config.yaml")
 
 
@@ -129,7 +133,10 @@ def load_auto_encoder(
 
     # Model weights checkpoint
     ckpt_path = path / f"{model_name}.pth"
-    checkpoint = safe_load(ckpt_path, map_location=device)
+    if model_name == "model_last" and has_checkpoint(path):
+        checkpoint = load_latest(path / "checkpoint_last.pth")["model"]
+    else:
+        checkpoint = safe_load(ckpt_path, map_location=device)
 
     ae_arch = select_ae_architecture(name_ae)
     model_kwargs = {}
@@ -142,6 +149,7 @@ def load_auto_encoder(
             path / mask_archive, config_ae.starting_grid, grids.get("wet_mask_variable", "mask"),
         )
         model_kwargs["wet_mask_selection"] = grids.get("wet_mask_selection", "nearest")
+        model_kwargs["distance_based_masking"] = grids.get("distance_based_masking", False)
     if eval_mode:
         with skip_init():
             ae = ae_arch(**config_ae, **model_kwargs)

@@ -4,7 +4,6 @@ import argparse
 import cloudpickle
 import dask
 import dawgz
-import itertools
 import os
 import re
 import wandb
@@ -22,6 +21,9 @@ import torch
 import appa2
 from pathlib import Path
 
+from appa2.checkpoint import (
+    TrainingState, atomic_save, can_resume, restore_checkpoint, resume_ready, save_checkpoint,
+)
 from appa2.config import PATH_AE
 from appa2.config.hydra import compose
 from appa2.data.const import (
@@ -35,13 +37,13 @@ from appa2.data.const import (
 from appa2.data.dataloaders import get_dataloader, prepare_batch
 from appa2.data.transforms import StandardizeTransform
 from appa2.diagnostics.plots import HorizontalGradientMagnitude, plot_image_grid
-from appa2.grid import create_original_grid
+from appa2.grid import OriginalGrid
 from appa2.losses import AELoss, dynamic_ice_loss_config, get_weights, get_area_weights
 from appa2.optim import get_optimizer, safe_gd_step
 
 from appa2.nn.gae import GraphAE
 from appa2.save import (
-    WET_MASK_ARCHIVE, load_graph_wet_mask, safe_load, safe_save, select_ae_architecture,
+    WET_MASK_ARCHIVE, load_graph_wet_mask, select_ae_architecture,
 )
 from appa2.data.data_config import get_dataset_specs
 cloudpickle.register_pickle_by_value(appa2)
@@ -117,6 +119,13 @@ def train(
     device = torch.device(f"cuda:{device_id}")
     torch.cuda.set_device(device)
 
+    run_path = PATH_AE / runid
+    if lap > 0:
+        prev_run_path = run_path / str(lap - 1)
+        if not resume_ready(prev_run_path, device, require_config=True):
+            dist.destroy_process_group()
+            return
+
     dask.config.set(scheduler="synchronous") ##PG: This is often useful with PyTorch’s DataLoader: its worker processes can already load different samples in parallel, so each worker can use synchronous Dask internally. It doesn’t disable DataLoader parallelism or GPU training.
 
     torch.set_float32_matmul_precision("high")
@@ -169,7 +178,7 @@ def train(
     snapshot_gradient_calculator = None
     if snapshot_grad_variables:
         if rank == 0:
-            coords, _ = create_original_grid(data_configs.grid)
+            coords, _ = OriginalGrid(data_configs.grid).get_coords()
             snapshot_gradient_calculator = HorizontalGradientMagnitude(data_configs.grid, coords)
             del coords, _
 
@@ -243,18 +252,8 @@ def train(
         cfg.ae["starting_grid"] = data_configs.grid
         cfg.ae["forcing_grid"] = cfg.grids.get("forcing", None)
 
-    PATH = PATH_AE / f"{runid}"
-    runpath = PATH / f"{lap}"
+    runpath = run_path / str(lap)
     runpath.mkdir(parents=True, exist_ok=True)
-
-    if lap > 0:
-        prev_runpath = PATH / f"{lap - 1}"
-
-        if not prev_runpath.exists() or not (prev_runpath / "metadata.yaml").exists():
-            print("Previous lap does not exist or ran for too short. Exiting.")
-
-            dist.destroy_process_group()
-            return
 
     ae_arch = select_ae_architecture(cfg.ae.name)
     model_kwargs = {}
@@ -263,7 +262,7 @@ def train(
     wet_mask_selection = cfg.grids.get("wet_mask_selection", "ocean_distance")
     previous_archive = None
     if lap > 0:
-        previous_grids = OmegaConf.load(prev_runpath / "config.yaml").grids
+        previous_grids = OmegaConf.load(prev_run_path / "config.yaml").grids
         previous_archive = previous_grids.get("wet_mask_archive")
         if bool(previous_archive) != bool(wet_mask_path) or (
             previous_archive and any(
@@ -272,6 +271,7 @@ def train(
                     ("wet_mask_path", None),
                     ("wet_mask_variable", "mask"),
                     ("wet_mask_selection", "ocean_distance"),
+                    ("distance_based_masking", False),
                 )
             )
         ):
@@ -288,7 +288,7 @@ def train(
         if rank == 0:
             if previous_archive:
                 wet_mask = load_graph_wet_mask(
-                    prev_runpath / previous_archive,
+                    prev_run_path / previous_archive,
                     cfg.grids.main,
                     wet_mask_variable,
                 )
@@ -305,6 +305,7 @@ def train(
         dist.barrier()
         model_kwargs["wet_mask"] = load_graph_wet_mask(archive_path, cfg.grids.main, wet_mask_variable)
         model_kwargs["wet_mask_selection"] = wet_mask_selection
+        model_kwargs["distance_based_masking"] = cfg.grids.get("distance_based_masking", False)
         with open_dict(cfg.grids):
             cfg.grids.wet_mask_archive = WET_MASK_ARCHIVE
 
@@ -323,26 +324,20 @@ def train(
         **cfg.optim,
     )
 
+    scaler = GradScaler("cuda")
+    checkpoint_args = dict(
+        model=ae.module,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        scaler=scaler,
+        loader=train_loader,
+        device=device,
+        batch_size_per_step=cfg.train.batch_size_per_step,
+    )
+    state = TrainingState()
     if lap > 0:
-        for obj, name in zip(
-            (ae.module, optimizer, scheduler), ("model", "optimizer", "scheduler")
-        ):
-            ckpt_path = prev_runpath / f"{name}_last.pth"
-            ckpt = safe_load(ckpt_path, map_location=device)
-
-            if name == "model":
-                obj.load_state_dict(ckpt, strict=False)
-            else:
-                obj.load_state_dict(ckpt)
-
-        # Metadata json
-        with open(prev_runpath / "metadata.yaml", "r") as f:
-            metadata = OmegaConf.load(f)
-            start_step = metadata["last_step_done"] + 1
-            best_val_loss = float(metadata["best_val_loss"])
-    else:
-        start_step = 0
-        best_val_loss = float("inf")
+        state = restore_checkpoint(prev_run_path, legacy_strict=False, **checkpoint_args)
+    start_step = state.start_step
 
     if start_step >= cfg.train.update_steps:
         dist.destroy_process_group()
@@ -392,7 +387,6 @@ def train(
         # Kill switch
         open(runpath / ".running", "a").close()
 
-    scaler = GradScaler("cuda")
     precision = getattr(torch, cfg.train.precision)
 
     if cfg.loss.latitude_weighting:
@@ -440,23 +434,10 @@ def train(
         cfg.train.batch_element_per_gpu * world_size
     )
 
-    count_log_train = 0
-    count_log_val = 0
     count_log_save = 0
-    losses = []
-    grads = []
 
-    # Train
     ae.train()
-
-    def cycle(loader):
-        for epoch in itertools.count():
-            if loader.sampler is not None:
-                loader.sampler.set_epoch(epoch)
-            for batch in loader:
-                yield batch
-
-    train_iter = cycle(train_loader)
+    train_iter = state.batches(train_loader)
 
     dist.barrier()
     
@@ -507,12 +488,12 @@ def train(
                 # print(
                 # f"[rank={rank} step={step}] after update attempt: grad_norm={grad.item()}",
                 # flush=True)
-                grads.append(grad)
+                state.grads.append(grad)
             else:
                 with ae.no_sync():
                     scaler.scale(loss / grad_acc_steps).backward()
 
-            losses.append(torch.stack((
+            state.losses.append(torch.stack((
                 loss.detach(),
                 loss_output.ice_bce.detach(),
                 loss_output.reconstruction.detach(),
@@ -524,8 +505,8 @@ def train(
         # LR scheduler
         scheduler.step()
 
-        count_log_train += cfg.train.batch_size_per_step
-        count_log_val += cfg.train.batch_size_per_step
+        state.count_log_train += cfg.train.batch_size_per_step
+        state.count_log_val += cfg.train.batch_size_per_step
         count_log_save += cfg.train.batch_size_per_step
 
         if rank == 0:
@@ -535,9 +516,9 @@ def train(
             logs["train/update_steps_done"] = step + 1
 
         # Logging
-        if cfg.train.log_interval <= count_log_train:
-            losses = torch.stack(losses)
-            grads = torch.stack(grads)
+        if cfg.train.log_interval <= state.count_log_train:
+            losses = torch.stack(state.losses)
+            grads = torch.stack(state.grads)
 
             if rank == 0:
                 losses_list = [torch.empty_like(losses) for _ in range(world_size)]
@@ -567,7 +548,7 @@ def train(
                 logs["train/lr"] = optimizer.param_groups[0]["lr"]
 
         # Validation
-        log_validation = cfg.valid.log_interval <= count_log_val
+        log_validation = cfg.valid.log_interval <= state.count_log_val
         if log_validation:
             with torch.no_grad():
                 ae.eval()
@@ -730,9 +711,9 @@ def train(
                         gradient_calculator=snapshot_gradient_calculator,
                     )
 
-                    if logs["valid/losses/mean"] < best_val_loss:
-                        best_val_loss = logs["valid/losses/mean"]
-                        safe_save(
+                    if logs["valid/losses/mean"] < state.best_val_loss:
+                        state.best_val_loss = logs["valid/losses/mean"]
+                        atomic_save(
                             ae.module.state_dict(),
                             runpath / "model_best.pth",
                         )
@@ -744,39 +725,23 @@ def train(
                 # Reset to train after validation
                 ae.train()
 
-                count_log_val = 0
+                state.count_log_val = 0
 
-        if rank == 0 and count_log_save >= cfg.train.save_interval:
-            for obj, name in zip(
-                (ae.module, optimizer, scheduler), ("model", "optimizer", "scheduler")
-            ):
-                safe_save(
-                    obj.state_dict(),
-                    runpath / f"{name}_last.pth",
-                )
-
-            with open(runpath / "metadata.yaml", "w") as f:
-                OmegaConf.save(
-                    {
-                        "last_step_done": step,
-                        "best_val_loss": best_val_loss,
-                        "lap": lap,
-                        "runid": runid,
-                    },
-                    f,
-                )
-
-            count_log_save = 0
-
-        if log_validation or cfg.train.log_interval <= count_log_train:
-            if cfg.train.log_interval <= count_log_train:
-                count_log_train = 0
-                losses = []
-                grads = []
+        if log_validation or cfg.train.log_interval <= state.count_log_train:
+            if cfg.train.log_interval <= state.count_log_train:
+                state.count_log_train = 0
+                state.losses.clear()
+                state.grads.clear()
                 if rank == 0:
                     update_steps.set_postfix(loss=logs["train/losses/mean"])
             if rank == 0:
                 run.log(logs, step=step)
+
+        if count_log_save >= cfg.train.save_interval or step + 1 == cfg.train.update_steps:
+            save_checkpoint(
+                runpath, state=state, step=step, runid=runid, lap=lap, **checkpoint_args
+            )
+            count_log_save = 0
 
     if rank == 0:
         run.finish()
@@ -822,6 +787,11 @@ if __name__ == "__main__":
     laps = args.laps
 
     assert not (args.continue_ and args.fork), "Cannot continue and fork at the same time."
+
+    if args.continue_ or args.fork:
+        source_lap = PATH_AE / (args.continue_ or args.fork)
+        if not can_resume(source_lap, require_config=True):
+            parser.error(f"Missing config or complete checkpoint in {source_lap}")
 
     if args.continue_:
         runid, lap_start = args.continue_.split("/")

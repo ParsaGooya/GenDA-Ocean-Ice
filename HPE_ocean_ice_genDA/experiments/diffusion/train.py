@@ -5,7 +5,6 @@ import cloudpickle
 import os
 import re
 import wandb
-import itertools
 import os
 import time
 from math import ceil
@@ -17,6 +16,9 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import appa2
 
+from appa2.checkpoint import (
+    TrainingState, atomic_save, can_resume, restore_checkpoint, resume_ready, save_checkpoint,
+)
 from appa2.config import PATH_AE
 from appa2.config.hydra import compose
 from appa2.data.const import GLORYS_DATASET_DATES_TRAINING, GLORYS_DATASET_DATES_VALIDATION
@@ -27,7 +29,7 @@ from appa2.diffusion import DenoiserLoss, create_denoiser, create_schedule
 from appa2.grid import latlon_to_xyz
 from appa2.optim import get_optimizer, safe_gd_step
 from appa2.sampling import DDIMSampler
-from appa2.save import load_auto_encoder, safe_load, safe_save
+from appa2.save import load_auto_encoder
 
 cloudpickle.register_pickle_by_value(appa2)
 
@@ -142,6 +144,13 @@ def train(
     # Use the configuration archived with the exact checkpoint that produced the dump.
     dump_root = PATH_AE / cfg.ae_run / "latents"
     latent_folder = dump_root / cfg.latent_dump
+    run_path = latent_folder / "denoisers" / runid
+    if lap > 0:
+        prev_run_path = run_path / str(lap - 1)
+        if not resume_ready(prev_run_path, device):
+            dist.destroy_process_group()
+            return
+
     archive = latent_folder / "ae"
     ae_cfg = compose(config_file=archive / "config.yaml")
     has_forcing = ae_cfg.grids.get("forcing", None) is not None
@@ -229,31 +238,23 @@ def train(
         **cfg.optim,
     )
 
-    run_path = latent_folder / "denoisers" / f"{runid}"
     lap_path = run_path / f"{lap}"
     lap_path.mkdir(parents=True, exist_ok=True)
 
+    scaler = GradScaler("cuda")
+    checkpoint_args = dict(
+        model=model.module,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        scaler=scaler,
+        loader=train_loader,
+        device=device,
+        batch_size_per_step=cfg.train.batch_size_per_step,
+    )
+    state = TrainingState()
     if lap > 0:
-        prev_run_path = run_path / f"{lap - 1}"
-
-        if not prev_run_path.exists() or not (prev_run_path / "metadata.yaml").exists():
-            raise FileExistsError("Previous lap does not exist or ran for too short. Exiting.")
-
-        for obj, name in zip(
-            (model.module, optimizer, scheduler),
-            ("model", "optimizer", "scheduler"),
-        ):
-            ckpt_path = prev_run_path / f"{name}_last.pth"
-            ckpt = safe_load(ckpt_path, map_location=device)
-            obj.load_state_dict(ckpt)
-
-        with open(prev_run_path / "metadata.yaml", "r") as f:
-            metadata = OmegaConf.load(f)
-            start_step = metadata["last_step_done"] + 1
-            best_val_loss = float(metadata["best_val_loss"])
-    else:
-        start_step = 0
-        best_val_loss = float("inf")
+        state = restore_checkpoint(prev_run_path, **checkpoint_args)
+    start_step = state.start_step
 
     if start_step >= cfg.train.update_steps:
         dist.destroy_process_group()
@@ -299,7 +300,6 @@ def train(
         # Kill switch
         open(lap_path / ".running", "a").close()
 
-    scaler = GradScaler("cuda")
     precision = getattr(torch, cfg.train.precision)
 
     if rank == 0:
@@ -311,23 +311,10 @@ def train(
         cfg.train.batch_element_per_gpu * world_size
     )
 
-    count_log_train = 0
-    count_log_val = 0
     count_log_save = 0
-    losses = []
-    grads = []
 
-    # Train
     model.train()
-
-    def cycle(loader):
-        for epoch in itertools.count():
-            if loader.sampler is not None:
-                loader.sampler.set_epoch(epoch)
-            for batch in loader:
-                yield batch
-
-    train_iter = cycle(train_loader)
+    train_iter = state.batches(train_loader)
 
     dist.barrier()
 
@@ -360,19 +347,19 @@ def train(
                 # Only synchronize the last step
                 scaler.scale(loss / grad_acc_steps).backward()
                 grad = safe_gd_step(optimizer, grad_clip=cfg.optim.grad_clip, scaler=scaler)
-                grads.append(grad)
+                state.grads.append(grad)
             else:
                 with model.no_sync():
                     scaler.scale(loss / grad_acc_steps).backward()
 
-            losses.append(loss.detach())
+            state.losses.append(loss.detach())
 
             del request, batch, loss
 
         scheduler.step()
 
-        count_log_train += cfg.train.batch_size_per_step
-        count_log_val += cfg.train.batch_size_per_step
+        state.count_log_train += cfg.train.batch_size_per_step
+        state.count_log_val += cfg.train.batch_size_per_step
         count_log_save += cfg.train.batch_size_per_step
 
         if rank == 0:
@@ -382,11 +369,11 @@ def train(
             logs["train/update_steps_done"] = step + 1
 
         # Decide before either counter is reset.
-        log_train = count_log_train >= cfg.train.log_interval
-        log_valid = count_log_val >= cfg.valid.log_interval
+        log_train = state.count_log_train >= cfg.train.log_interval
+        log_valid = state.count_log_val >= cfg.valid.log_interval
         if log_train:
-            losses = torch.stack(losses)
-            grads = torch.stack(grads)
+            losses = torch.stack(state.losses)
+            grads = torch.stack(state.grads)
 
             if rank == 0:
                 losses_list = [torch.empty_like(losses) for _ in range(world_size)]
@@ -502,9 +489,9 @@ def train(
                     logs["valid/losses/mean"] = valid_losses.mean().item()
                     logs["valid/losses/std"] = valid_losses.std(unbiased=False).item()
 
-                    if logs["valid/losses/mean"] < best_val_loss:
-                        best_val_loss = logs["valid/losses/mean"]
-                        safe_save(
+                    if logs["valid/losses/mean"] < state.best_val_loss:
+                        state.best_val_loss = logs["valid/losses/mean"]
+                        atomic_save(
                             model.module.state_dict(),
                             lap_path / "model_best.pth",
                         )
@@ -515,38 +502,22 @@ def train(
             # Reset to train after validation
             model.train()
 
-            count_log_val = 0
-
-        if rank == 0 and count_log_save >= cfg.train.save_interval:
-            for obj, name in zip(
-                (model.module, optimizer, scheduler), ("model", "optimizer", "scheduler")
-            ):
-                safe_save(
-                    obj.state_dict(),
-                    lap_path / f"{name}_last.pth",
-                )
-
-            with open(lap_path / "metadata.yaml", "w") as f:
-                OmegaConf.save(
-                    {
-                        "last_step_done": step,
-                        "best_val_loss": best_val_loss,
-                        "lap": lap,
-                        "runid": runid,
-                    },
-                    f,
-                )
-
-            count_log_save = 0
+            state.count_log_val = 0
 
         if log_train:
-            count_log_train = 0
-            losses = []
-            grads = []
+            state.count_log_train = 0
+            state.losses.clear()
+            state.grads.clear()
             if rank == 0:
                 update_steps.set_postfix(loss=logs["train/losses/mean"])
         if rank == 0 and (log_train or log_valid):
             run.log(logs, step=step)
+
+        if count_log_save >= cfg.train.save_interval or step + 1 == cfg.train.update_steps:
+            save_checkpoint(
+                lap_path, state=state, step=step, runid=runid, lap=lap, **checkpoint_args
+            )
+            count_log_save = 0
 
     if rank == 0:
         run.finish()
@@ -594,6 +565,11 @@ if __name__ == "__main__":
 
     assert not (args.continue_ and args.fork), "Cannot continue and fork at the same time."
 
+    if args.continue_ or args.fork:
+        source_lap = Path(args.continue_ or args.fork)
+        if not can_resume(source_lap, require_config=True):
+            parser.error(f"Missing config or complete checkpoint in {source_lap}")
+
     if args.continue_:
         runid, lap_start = args.continue_.split("/")[-2:]
         lap_start = int(lap_start) + 1
@@ -603,7 +579,7 @@ if __name__ == "__main__":
         config_path = f"{args.fork}/config.yaml"
 
         runid = wandb.util.generate_id()
-        forked_lap_path = Path(args.fork)
+        forked_lap_path = source_lap.absolute()
         new_lap_path = forked_lap_path.parent.parent / runid / f"{lap_start - 1}"
 
         # Create symlink to the run we fork from
