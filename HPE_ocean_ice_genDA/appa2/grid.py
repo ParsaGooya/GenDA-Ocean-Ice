@@ -570,6 +570,11 @@ class Icosphere:
         """Nominal angular spacing in degrees from mean full-sphere area per vertex."""
         return math.degrees(math.sqrt(4 * math.pi / self.num_vertices))
 
+    def get_wet_mask_radius(self, pooling_radius: float) -> float:
+        """Return half the larger of the pooling radius and nominal spacing, in radians."""
+        resolution = math.radians(self.resolution)
+        return max(pooling_radius / 2, resolution / 2)
+
     def get_wet_mask(
         self,
         wet_mask_sampler: WetMaskSampler,

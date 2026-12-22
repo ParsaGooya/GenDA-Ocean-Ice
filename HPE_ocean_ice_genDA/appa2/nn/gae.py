@@ -320,7 +320,7 @@ class GraphAE(nn.Module):
             sphere.get_graph(
                 polar_cap_filter=self.polar_cap_filter,
                 wet_mask_sampler=wet_sampler,
-                max_arc=pool_args[level]["max_arc"] if use_ocean_distance else None,
+                max_arc=sphere.get_wet_mask_radius(pool_args[level]["max_arc"]) if use_ocean_distance else None,
             )
             for level, sphere in enumerate(icospheres)
         ]
