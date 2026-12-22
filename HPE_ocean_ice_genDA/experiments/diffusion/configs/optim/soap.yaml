@@ -7,5 +7,8 @@ merge_dims: false
 learning_rate: 1e-4
 weight_decay: 0.0
 warmup: 0
+decay_start: null  # Defaults to the end of warmup.
+decay_end: null  # Defaults to train.update_steps.
+min_lr_ratio: null  # Defaults to 0 for linear/cosine, 1e-6 for exponential.
 scheduler: null
 grad_clip: 1

@@ -69,6 +69,9 @@ def get_optimizer(
     # Ignored
     name: str = None,
     grad_clip: Optional[float] = None,
+    decay_start: Optional[int] = None,
+    decay_end: Optional[int] = None,
+    min_lr_ratio: Optional[float] = None,
 ) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler]:
     r"""Instantiates an optimizer and scheduler.
 
@@ -80,7 +83,10 @@ def get_optimizer(
         weight_decay: The weight decay.
         scheduler: The scheduler name.
         update_steps: The total number of update steps.
-        warmup: The number of warmup epochs.
+        warmup: Number of linear warmup updates.
+        decay_start: Update at which decay begins (defaults to the end of warmup).
+        decay_end: Update at which decay stops (defaults to update_steps).
+        min_lr_ratio: Final LR fraction (defaults to 1e-6 for exponential, zero otherwise).
 
     Returns:
         An optimizer/scheduler pair.
@@ -119,25 +125,37 @@ def get_optimizer(
     else:
         raise NotImplementedError()
 
-    if scheduler is None:
-        lr_lambda = lambda t: 1
-    elif scheduler == "linear":
-        lr_lambda = lambda t: max(0, 1 - (t / update_steps))
-    elif scheduler == "cosine":
-        lr_lambda = lambda t: (1 + math.cos(math.pi * t / update_steps)) / 2
-    elif scheduler == "exponential":
-        lr_lambda = lambda t: math.exp(math.log(1e-6) * t / update_steps)
-    else:
+    warmup = 0 if warmup is None else warmup
+    decay_start = warmup if decay_start is None else decay_start
+    decay_end = update_steps if decay_end is None else decay_end
+    if min_lr_ratio is None:
+        min_lr_ratio = 1e-6 if scheduler == "exponential" else 0.0
+
+    if not 0 <= warmup <= decay_start:
+        raise ValueError("Expected 0 <= warmup <= decay_start.")
+    if scheduler is not None and (decay_end is None or decay_end <= decay_start):
+        raise ValueError("Expected decay_end > decay_start.")
+    if not 0 <= min_lr_ratio <= 1 or (scheduler == "exponential" and min_lr_ratio == 0):
+        raise ValueError("min_lr_ratio must be in [0, 1] and positive for exponential decay.")
+
+    if scheduler not in (None, "linear", "cosine", "exponential"):
         raise NotImplementedError()
 
-    if warmup is None:
-        cold_lr_lambda = lr_lambda
-    else:
-        cold_lr_lambda = lambda t: min(1, (t + 1) / (warmup + 1)) * lr_lambda(t)
+    def lr_lambda(t):
+        if t < warmup:
+            return (t + 1) / (warmup + 1)
+        if scheduler is None or t <= decay_start:
+            return 1.0
+        if t >= decay_end:
+            return min_lr_ratio
+        progress = (t - decay_start) / (decay_end - decay_start)
+        if scheduler == "exponential":
+            return min_lr_ratio ** progress
+        if scheduler == "cosine":
+            progress = (1 - math.cos(math.pi * progress)) / 2
+        return min_lr_ratio + (1 - min_lr_ratio) * (1 - progress)
 
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, cold_lr_lambda)
-
-    return optimizer, scheduler
+    return optimizer, torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
 def safe_gd_step(
