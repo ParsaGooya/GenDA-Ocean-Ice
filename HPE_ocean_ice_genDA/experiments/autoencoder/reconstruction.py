@@ -118,6 +118,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
         surface_variable_weights=loss.get("surface_variable_weights"),
         depth_variable_weights=loss.get("depth_variable_weights"),
         wet_mask_path=specs.wet_mask_path,
+        wet_mask_name=specs.wet_mask_variable,
         levels=specs.depth_levels,
         depth_dim_name=specs.state_dims.depth_dim,
         level_weighting_method=loss.get("level_weighting_method", "grid_size"),

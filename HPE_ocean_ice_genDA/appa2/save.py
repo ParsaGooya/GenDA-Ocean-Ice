@@ -78,9 +78,9 @@ def load_graph_wet_mask(
 def archive_auto_encoder(source: Path, destination: Path, checkpoint: str) -> None:
     """Archive a checkpoint and the inputs needed to rebuild its graph."""
     config = OmegaConf.load(source / "config.yaml")
-    mask_archive = config.get("grids", {}).get("wet_mask_archive")
     destination.mkdir(parents=True, exist_ok=True)
-    if mask_archive:
+    if config.grids.mask_land_on_main_grid:
+        mask_archive = config.grids.wet_mask_archive
         shutil.copy2(source / mask_archive, destination / mask_archive)
     if checkpoint == "model_last" and has_checkpoint(source):
         atomic_save(load_latest(source / "checkpoint_last.pth")["model"], destination / "model.pth")
@@ -131,16 +131,15 @@ def load_auto_encoder(
 
     ae_arch = select_ae_architecture(name_ae)
     model_kwargs = {}
-    grids = config.get("grids", {})
-    mask_archive = grids.get("wet_mask_archive")
-    if mask_archive:
+    grids = config.grids
+    if grids.mask_land_on_main_grid:
         if ae_arch is not GraphAE:
             raise ValueError("Graph wet masks require a graph autoencoder.")
         model_kwargs["wet_mask"] = load_graph_wet_mask(
-            path / mask_archive, config_ae.starting_grid, grids.get("wet_mask_variable", "mask"),
+            path / grids.wet_mask_archive, config_ae.starting_grid, grids.wet_mask_variable,
         )
-        model_kwargs["wet_mask_selection"] = grids.get("wet_mask_selection", "nearest")
-        model_kwargs["distance_based_masking"] = grids.get("distance_based_masking", False)
+        model_kwargs["wet_mask_selection"] = grids.wet_mask_selection
+        model_kwargs["extend_inland"] = grids.extend_inland
     if eval_mode:
         with skip_init():
             ae = ae_arch(**config_ae, **model_kwargs)

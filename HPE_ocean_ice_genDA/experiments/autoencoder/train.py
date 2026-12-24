@@ -6,6 +6,7 @@ import dask
 import dawgz
 import os
 import re
+import shutil
 import wandb
 import matplotlib.pyplot as plt
 import time
@@ -91,6 +92,32 @@ def log_snapshots_plots(
             plt.close(fig)
 
 
+def validate_graph_settings(cfg: DictConfig, previous: DictConfig | None = None) -> None:
+    """Reject invalid masking and topology changes before constructing a resumed graph."""
+    grids = cfg.grids
+    if not isinstance(grids.mask_land_on_main_grid, bool) or not isinstance(grids.extend_inland, bool):
+        raise ValueError("mask_land_on_main_grid and extend_inland must be booleans.")
+    if grids.extend_inland and (not grids.mask_land_on_main_grid or grids.wet_mask_selection != "ocean_distance"):
+        raise ValueError("extend_inland requires mask_land_on_main_grid=true and ocean_distance selection.")
+    if grids.mask_land_on_main_grid and grids.wet_mask_selection not in ("nearest", "ocean_distance"):
+        raise ValueError(f"Unsupported wet-mask selection {grids.wet_mask_selection!r}.")
+    if previous is None:
+        return
+
+    keys = ["main", "forcing", "mask_land_on_main_grid"]
+    if grids.mask_land_on_main_grid:
+        keys.extend(["wet_mask_selection", "extend_inland"])
+    changed = [f"grids.{key}" for key in keys if grids.get(key) != previous.grids.get(key)]
+    for key in (
+        "ico_divisions", "polar_cap_filter_longitude_bands", "polar_cap_filter_min_latitudes",
+        "use_hop_pooling", "pooling_area", "forcing_pooling_area", "self_attention_hops",
+    ):
+        if cfg.ae.get(key) != previous.ae.get(key):
+            changed.append(f"ae.{key}")
+    if changed:
+        raise ValueError(f"Graph topology settings changed: {', '.join(changed)}. Start a new run.")
+
+
 def train(
     runid: str,
     cfg: DictConfig,
@@ -120,11 +147,14 @@ def train(
     torch.cuda.set_device(device)
 
     run_path = PATH_AE / runid
+    previous = None
     if lap > 0:
         prev_run_path = run_path / str(lap - 1)
         if not resume_ready(prev_run_path, device, require_config=True):
             dist.destroy_process_group()
             return
+        previous = OmegaConf.load(prev_run_path / "config.yaml")
+    validate_graph_settings(cfg, previous)
 
     dask.config.set(scheduler="synchronous") ##PG: This is often useful with PyTorch’s DataLoader: its worker processes can already load different samples in parallel, so each worker can use synchronous Dask internally. It doesn’t disable DataLoader parallelism or GPU training.
 
@@ -175,6 +205,21 @@ def train(
 
 
     data_configs = get_dataset_specs(cfg.grids.main)
+    ae_arch = select_ae_architecture(cfg.ae.name)
+    if cfg.grids.mask_land_on_main_grid:
+        if ae_arch is not GraphAE:
+            raise ValueError("Graph wet masks require a graph autoencoder.")
+        if previous is None:
+            path = data_configs.wet_mask_path
+            if path is None or str(path) in ("", "?"):
+                raise ValueError(f"Configure the wet mask path for {data_configs.grid} before masking land.")
+            mask_path = Path(path).expanduser()
+            mask_variable = data_configs.wet_mask_variable
+        else:
+            mask_path = prev_run_path / previous.grids.wet_mask_archive
+            mask_variable = previous.grids.wet_mask_variable
+        if not mask_path.is_file():
+            raise FileNotFoundError(f"Missing graph wet mask: {mask_path}")
     native_grid = get_native_grid(data_configs.grid)
     snapshot_gradient_calculator = None
     if snapshot_grad_variables:
@@ -254,59 +299,30 @@ def train(
     runpath = run_path / str(lap)
     runpath.mkdir(parents=True, exist_ok=True)
 
-    ae_arch = select_ae_architecture(cfg.ae.name)
     model_kwargs = {}
-    wet_mask_path = cfg.grids.get("wet_mask_path")
-    wet_mask_variable = cfg.grids.get("wet_mask_variable", "mask")
-    wet_mask_selection = cfg.grids.get("wet_mask_selection", "ocean_distance")
-    previous_archive = None
-    if lap > 0:
-        previous_grids = OmegaConf.load(prev_run_path / "config.yaml").grids
-        previous_archive = previous_grids.get("wet_mask_archive")
-        if bool(previous_archive) != bool(wet_mask_path) or (
-            previous_archive and any(
-                previous_grids.get(key, default) != cfg.grids.get(key, default)
-                for key, default in (
-                    ("wet_mask_path", None),
-                    ("wet_mask_variable", "mask"),
-                    ("wet_mask_selection", "ocean_distance"),
-                    ("distance_based_masking", False),
-                )
-            )
-        ):
-            raise ValueError("Graph wet-mask settings changed. Start a new training run.")
-
-    if wet_mask_path:
-        if ae_arch is not GraphAE:
-            raise ValueError("Graph wet masks require a graph autoencoder.")
-        if wet_mask_selection not in ("nearest", "ocean_distance"):
-            raise NotImplementedError(
-                f"Wet-mask selection method {wet_mask_selection!r} is not implemented."
-            )
+    if cfg.grids.mask_land_on_main_grid:
         archive_path = runpath / WET_MASK_ARCHIVE
-        if rank == 0:
-            if previous_archive:
-                wet_mask = load_graph_wet_mask(
-                    prev_run_path / previous_archive,
-                    cfg.grids.main,
-                    wet_mask_variable,
-                )
-            else:
-                wet_mask = load_graph_wet_mask(
-                    Path(wet_mask_path).expanduser(),
-                    cfg.grids.main,
-                    wet_mask_variable,
-                    data_configs.state_dims.depth_dim,
-                )
-            temp_path = archive_path.with_suffix(".partial.nc")
-            wet_mask.to_netcdf(temp_path)
-            temp_path.replace(archive_path)
-        dist.barrier()
-        model_kwargs["wet_mask"] = load_graph_wet_mask(archive_path, cfg.grids.main, wet_mask_variable)
-        model_kwargs["wet_mask_selection"] = wet_mask_selection
-        model_kwargs["distance_based_masking"] = cfg.grids.get("distance_based_masking", False)
         with open_dict(cfg.grids):
             cfg.grids.wet_mask_archive = WET_MASK_ARCHIVE
+            cfg.grids.wet_mask_variable = mask_variable
+        if rank == 0:
+            temp_path = archive_path.with_suffix(".partial.nc")
+            if previous is not None:
+                # Preserve the exact surface mask even if the dataset has changed.
+                shutil.copyfile(mask_path, temp_path)
+            else:
+                wet_mask = load_graph_wet_mask(
+                    mask_path, data_configs.grid, mask_variable,
+                    data_configs.state_dims.depth_dim,
+                )
+                wet_mask.to_netcdf(temp_path)
+            temp_path.replace(archive_path)
+        dist.barrier()
+        model_kwargs["wet_mask"] = load_graph_wet_mask(
+            archive_path, data_configs.grid, cfg.grids.wet_mask_variable,
+        )
+        model_kwargs["wet_mask_selection"] = cfg.grids.wet_mask_selection
+        model_kwargs["extend_inland"] = cfg.grids.extend_inland
 
     ae = ae_arch(**cfg.ae, **model_kwargs).to(device)
 

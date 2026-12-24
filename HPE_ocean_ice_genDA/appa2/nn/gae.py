@@ -204,7 +204,7 @@ class GraphAE(nn.Module):
         ico_divisions: Number of icosahedron subdivisions for each intermediate resolution.
         self_attention_blocks: Number of self-attention blocks at each intermediate resolution.
         pooling_area: Number of surface per point used for pooling at each intermediate resolution.
-        distance_based_masking: Extend the native ocean_distance graph inland by one grid spacing.
+        extend_inland: Extend the native ocean_distance graph inland by one grid spacing.
         use_hop_pooling: Whether to use hop for pooling area.
         self_attention_hops: Number of hops for self-attention at each intermediate level. If not specified, use multi-mesh attention.
         saturation: Saturation function used for latent regularization. Either softclip, softclip2, tanh or asinh.
@@ -249,10 +249,12 @@ class GraphAE(nn.Module):
         forcing_latent_injection: str = "both", # "encoder", "decoder", "both" 
         wet_mask: Optional[DataArray] = None,
         wet_mask_selection: str = "nearest",
-        distance_based_masking: bool = False,
+        extend_inland: bool = False,
         **kwargs,
     ):
         super().__init__()
+        if extend_inland and (wet_mask is None or wet_mask_selection != "ocean_distance"):
+            raise ValueError("extend_inland requires a wet mask and ocean_distance selection.")
         if starting_grid not in get_args(SUPPORTED_GRIDS):
             raise ValueError(
                 f"Unsupported starting grid {starting_grid}. Supported grids are {SUPPORTED_GRIDS}."
@@ -333,7 +335,7 @@ class GraphAE(nn.Module):
             raise ValueError("The wet mask leaves an empty native grid.")
 
         # Extend only after sampling the icospheres from the strictly wet grid.
-        if distance_based_masking and use_ocean_distance:
+        if extend_inland:
             grid, mask = native_grid.extend_inland(full_grid, mask, wet_sampler, self.polar_cap_filter)
         self.register_buffer("starting_grid", grid)
         self.register_buffer("polar_mask", mask)

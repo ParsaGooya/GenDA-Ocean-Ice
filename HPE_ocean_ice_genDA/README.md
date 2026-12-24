@@ -350,14 +350,75 @@ Current public ocean methods accept raw forcing; they do not yet accept cached
 features. Changing grids changes geometry buffers;
 transfer across grids should preserve learned weights and rebuild geometry.
 
+## Land masking on the main grid
+
+The graph autoencoder uses these defaults in `experiments/autoencoder/configs/train.yaml`.
+
+```yaml
+grids:
+  main: glorys_25
+  forcing: era5
+  mask_land_on_main_grid: false
+  wet_mask_selection: ocean_distance
+  extend_inland: false
+```
+
+Set `grids.mask_land_on_main_grid=true` to prune land nodes from the main
+graph. The forcing grid is unchanged. The existing polar filter still applies.
+For a new run, `get_dataset_specs(grids.main)` supplies the wet-mask path,
+variable name (default `mask`) and native depth dimension. A 3D mask uses
+the shallowest level. Configure the file in `appa2/config/__init__.py` and
+any variable override in `appa2/data/data_config.py`.
+
+- `nearest` retains a covered icosphere vertex if its closest native cell is wet.
+- `ocean_distance` retains a covered vertex within the level's pooling radius
+  of a retained wet cell.
+- `extend_inland=true` requires masking and `ocean_distance`. After selecting
+  icosphere vertices, it adds native land cells within one nominal spacing
+  of the original wet cells. It does not grow the icosphere masks.
+
+Each masked lap saves `graph_wet_mask.nc` and the resolved variable name.
+Resume and fork copy the previous lap’s archived surface mask, and inference
+reads that archive directly. Changing the dataset mask path does not replace
+the archived mask. Start a new run to change grid selection, masking, mesh
+levels, polar filters or pooling radii. Checkpoints require the current
+graph configuration keys.
+Training loss still uses the per-batch validity mask. Reconstruction evaluates
+its separate depth-dependent weights using the dataset mask.
+
 ## Indexed structured-grid loading
 
 `StructuredGridDataset` scans NetCDF metadata into an in-memory mapping from each
 variable/date to its file and time offset. Directories are searched recursively,
 so `root/variable/year/*.nc` is supported, as are individual files and sequences.
-No archive-wide Dask graph is built. All requested days must exist in every
-dynamic variable; duplicates, missing dates and inconsistent grids raise errors.
-Static ocean context shares the state grid; forcing may use a different grid.
+No archive-wide Dask graph is built. Every dynamic variable must cover each
+requested day exactly once.
+
+### Horizontal grid validation
+
+Both `StructuredGridDataset` and the Dask loader `StructuredGridDataset2` use
+the graph's native grid as the reference. GLORYS and ERA5 use their generated
+latitude and longitude axes. RIOPS uses the paired navigation arrays from
+`PATH_RIOPS_GRID`. Surface, depth and context share the ocean reference.
+Forcing has its own reference. Each grid caches `horizontal_reference` on
+first use and derives `horizontal_shape` from it. Datasets built from the same
+specifications reuse that cache. Each dataset still validates its own sources.
+
+- For each enabled source (surface, depth, context and forcing), the loader
+  checks the first file it encounters containing a requested variable for
+  that source. Coordinates must match native order within an absolute
+  tolerance of 0.0001 degrees. Unrelated files do not count. Sources starting
+  in the same file on the same grid can share a single coordinate check.
+- Every requested field must have the expected horizontal dimensions and
+  native row and column counts. Later files for that source receive only this
+  horizontal shape check. The Dask loader combines rows and columns by
+  position. Depth selection and daily date checks still run across the archive.
+
+A later file with reversed, shifted or staggered coordinates and the same
+shape will pass. Check coordinate consistency during preprocessing before
+combining files from different grid versions or processing pipelines.
+
+### Loading a trajectory
 
 ```python
 from appa2.data.data_config import get_dataset_specs

@@ -64,7 +64,8 @@ class dataset_config:
     depth_path: Optional[NetCDFSource] = None
     forcing_path: Optional[NetCDFSource] = None
     context_path: Optional[NetCDFSource] = None
-    wet_mask_path: Optional[NetCDFSource] = None
+    wet_mask_path: str | Path | None = None
+    wet_mask_variable: str = "mask"
     path_stat_state:  Optional[NetCDFSource] = None
     path_stat_forcing:  Optional[NetCDFSource] = None
     context_dims: SourceDimensions | None = None

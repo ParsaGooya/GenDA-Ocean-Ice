@@ -32,8 +32,9 @@ are intentionally left external. Do not fill them with all-ocean or zero fields.
   Collocate staggered uo/vo and usi/vsi and verify their vector orientation
   before treating them as tracer fields. Duplicate days are rejected.
 - appa2/grid.py and save.py build graph nodes and load the shallowest mask.
-  Set grids.main=riops and grids.wet_mask_path to the prepared mask for graph
-  pruning. Both methods require a native cell centre (wet or dry) within one
+  Set PATH_RIOPS_WET_MASK to the prepared file. Enable graph pruning with
+  grids.main=riops and grids.mask_land_on_main_grid=true. Use grids.extend_inland=true
+  only with ocean_distance to add a one-spacing inland buffer to the native grid. Both methods require a native cell centre (wet or dry) within one
   nominal spacing (1/12° for RIOPS). Nearest sampling checks that centre's
   wet flag. Ocean-distance sampling separately checks for a wet centre within
   the mesh radius. Coverage allows a small buffer outside the grid.

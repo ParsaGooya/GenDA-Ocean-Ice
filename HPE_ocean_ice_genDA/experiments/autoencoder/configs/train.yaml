@@ -10,10 +10,9 @@ ae:
 grids:
   main: glorys_25
   forcing: era5
-  wet_mask_path: null
-  wet_mask_variable: "mask"
+  mask_land_on_main_grid: false  # Use the dataset surface mask for graph construction.
   wet_mask_selection: ocean_distance  # or nearest
-  distance_based_masking: false  # Extend the native grid inland by one spacing with ocean_distance.
+  extend_inland: false  # Extend the native grid inland by one spacing with ocean_distance.
 
 
 train:
