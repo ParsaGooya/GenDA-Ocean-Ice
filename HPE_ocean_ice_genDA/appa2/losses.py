@@ -51,12 +51,13 @@ def get_weights(
     level_weighting_method: Literal['grid_size', 'exponential_decay'] = 'grid_size',
     decay_scale: Optional[float] = None,
 ) -> Tensor:
-    """Build unnormalized float32 weights shaped (channels, N).
+    """Build float32 weights shaped (channels, N).
 
     Channel order matches StructuredGridDataset: surface variables, then all selected
     levels of each depth variable. Variable weights default to one. Horizontal
     area_per_grid has shape (N,), defaults to one, and may use any consistent
-    area units. Output stays on the grid coordinate device and retains node order.
+    area units. Areas are divided by their maximum before masking. All-zero
+    areas remain zero. Output stays on the grid coordinate device and retains node order.
 
     levels are depth centres in metres, positive downward, in dataset channel
     order. grid_size methods estimates layer thickness from midpoint boundaries, with
@@ -113,12 +114,15 @@ def get_weights(
     areas = torch.ones(n, device=device) if area_per_grid is None else area_per_grid.to(device=device, dtype=torch.float32)
     if areas.shape != (n,) or not torch.isfinite(areas).all() or (areas < 0).any():
         raise ValueError("area_per_grid must be finite, nonnegative and shaped (N,).")
+    if area_per_grid is not None:
+        max_area = areas.max()
+        areas = areas / torch.where(max_area > 0, max_area, 1.0)
     channel_weights = torch.cat([surface, (depth[:, None] * vertical[None, :]).flatten()])
     weights = channel_weights[:, None] * areas[None, :]
     if wet_mask_path is not None:
         horizontal_dims = native.horizontal_dims
         with xr.open_dataset(wet_mask_path) as ds:
-            field = ds[wet_mask_name]
+            field = native.extract_mask_field(ds, wet_mask_name)
             if depth_dim_name in field.dims:
                 if depth_dim_name not in field.indexes:
                     raise ValueError("Wet mask must have a depth coordinate.")
@@ -130,7 +134,7 @@ def get_weights(
                 raise ValueError("Depth variables require a wet mask with a depth dimension.")
 
             dims = (depth_dim_name, *horizontal_dims) if depth_dim_name in field.dims else horizontal_dims
-            native.validate_mask(ds, field, coords)
+            native.validate_file_horizontal_grid(field)
             field = field.transpose(*dims).load()
             if not bool((field.isnull() | field.isin([0, 1])).all()):
                 raise ValueError("Wet mask values must be 0, 1, or missing.")
