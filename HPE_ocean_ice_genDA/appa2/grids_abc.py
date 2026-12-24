@@ -1,6 +1,7 @@
 """Native grid interfaces shared by data loading, graph construction and losses."""
 
 from abc import ABC, abstractmethod
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +28,24 @@ class BaseGrid(ABC):
     @abstractmethod
     def areas(self) -> Tensor:
         """Return one nonnegative area weight per native node."""
+
+    @cached_property
+    def horizontal_reference(self) -> dict[str, np.ndarray]:
+        """Load native coordinates once per grid instance, shared by all its datasets."""
+        return self.get_horizontal_reference()
+
+    @abstractmethod
+    def get_horizontal_reference(self) -> dict[str, np.ndarray]:
+        """Return the graph's native axes or navigation, independent of source files."""
+
+    @property
+    @abstractmethod
+    def horizontal_shape(self) -> tuple[int, int]:
+        """Read the native row and column counts from an existing reference."""
+
+    @abstractmethod
+    def validate_file_horizontal_grid(self, ds: xr.Dataset) -> None:
+        """Reject a source whose horizontal coordinates differ in value, shape or node order."""
 
     def surface_mask(
         self, ds: xr.Dataset, variable: str, depth_dim: str | None = None,
@@ -59,6 +78,34 @@ class RectilinearGrid(BaseGrid):
 
     horizontal_dims = ("latitude", "longitude")
     plot_origin = "lower"
+
+    @abstractmethod
+    def get_axes(self) -> tuple[Tensor, Tensor]:
+        """Return 1D latitude and longitude axes in native graph order."""
+
+    def get_coords(self) -> Tensor:
+        return torch.cartesian_prod(*(torch.from_numpy(self.horizontal_reference[d]) for d in self.horizontal_dims))
+
+    def get_horizontal_reference(self):
+        """Keep just the two native axes instead of materializing every node pair."""
+        return {d: axis.numpy() for d, axis in zip(self.horizontal_dims, self.get_axes())}
+
+    @property
+    def horizontal_shape(self) -> tuple[int, int]:
+        rows, cols = self.horizontal_dims
+        return len(self.horizontal_reference[rows]), len(self.horizontal_reference[cols])
+
+    def validate_file_horizontal_grid(self, ds):
+        """Check native axis values and order to 1e-4 degrees without sorting."""
+        for dim in self.horizontal_dims:
+            if dim not in ds.coords or ds[dim].dims != (dim,):
+                raise ValueError(f"Expected a one-dimensional {dim!r} coordinate.")
+            axis = ds[dim].values
+            expected = self.horizontal_reference[dim]
+            if axis.shape != expected.shape or not np.allclose(
+                axis, expected, atol=1e-4, rtol=0,
+            ):
+                raise ValueError(f"Source {dim} coordinates do not match the native grid in order.")
 
     def areas(self) -> Tensor:
         """Relative weights for uniform angular spacing. Override for nonuniform axes."""
@@ -119,7 +166,20 @@ class CurvilinearGrid(BaseGrid):
             return self.navigation(ds)
 
     def get_coords(self) -> Tensor:
-        return torch.from_numpy(self.geometry().reshape(-1, 2))
+        # Graph operations may mutate their coordinates. Keep the cached array intact.
+        return torch.tensor(self.horizontal_reference["navigation"].reshape(-1, 2))
+
+    def get_horizontal_reference(self):
+        """Read the same paired coordinates used to build the native graph."""
+        return {"navigation": self.geometry()}
+
+    @property
+    def horizontal_shape(self) -> tuple[int, int]:
+        return self.horizontal_reference["navigation"].shape[:2]
+
+    def validate_file_horizontal_grid(self, ds):
+        """Compare physical navigation at every native index, even when x/y lack labels."""
+        self.check_grid(ds, self.horizontal_reference["navigation"])
 
     def check_grid(self, ds, expected: np.ndarray) -> None:
         actual = self.navigation(ds)

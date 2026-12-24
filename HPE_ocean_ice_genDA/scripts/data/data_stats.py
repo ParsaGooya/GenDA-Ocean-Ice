@@ -26,13 +26,12 @@ from appa2.date import split_daily_interval
 from appa2.grid import PolarCapFilter
 
 
-def polar_grid_mask(coords, polar_filter):
-    """Evaluate the GAE filter in the dataset's latitude-longitude order."""
+def polar_grid_mask(coords, polar_filter, horizontal_dims):
+    """Evaluate the GAE filter in the native row and column order of this source."""
     if "navigation" in coords:
         nav = torch.as_tensor(coords["navigation"])
         return polar_filter(nav.reshape(-1, 2)).reshape(nav.shape[:2])
-    latitude = torch.as_tensor(coords["latitude"], dtype=torch.float32)
-    longitude = torch.as_tensor(coords["longitude"], dtype=torch.float32)
+    latitude, longitude = (torch.as_tensor(coords[d], dtype=torch.float32) for d in horizontal_dims)
     vertices = torch.cartesian_prod(latitude, longitude)
     return polar_filter(vertices).reshape(latitude.numel(), longitude.numel())
 
@@ -119,8 +118,12 @@ def compute_statistics(config):
 
         state_mask = forcing_mask = None
         if polar_filter is not None:
-            state_mask = polar_grid_mask(dataset._ocean_coords, polar_filter).cuda()
-            forcing_mask = polar_grid_mask(dataset._forcing_coords, polar_filter).cuda()
+            state_mask = polar_grid_mask(
+                dataset.ocean_grid.horizontal_reference, polar_filter, dataset.ocean_grid.horizontal_dims
+            ).cuda()
+            forcing_mask = polar_grid_mask(
+                dataset.forcing_grid.horizontal_reference, polar_filter, dataset.forcing_grid.horizontal_dims
+            ).cuda()
 
         len_dl = len(dataloader)
 
@@ -187,7 +190,7 @@ def compute_statistics(config):
         num_ocean_vars = len(OCEAN_VARIABLES)
         num_levels = len(data_configs.depth_levels)
         num_forcing_vars = len(ATM_FORCING_VARIABLES)
-        depth_dim = data_configs.depth_dim_name
+        depth_dim = data_configs.state_dims.depth_dim
 
         ds = xr.Dataset(
             coords={

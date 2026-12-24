@@ -1,3 +1,8 @@
+"""Source dimensions, file paths and date ranges for structured-grid datasets."""
+
+import dataclasses
+from pathlib import Path
+from typing import Optional, Sequence
 
 from appa2.data.const import (
     GLORYS_DATASET_DATES_TRAINING,
@@ -23,20 +28,35 @@ from appa2.config import (
     PATH_RIOPS_STAT_STATE,
     PATH_RIOPS_WET_MASK,
 )
-from appa2.grid import SUPPORTED_GRIDS, RECTILINEAR_GRIDS
-from appa2.data.datasets import StructuredGridDataset, RiopsDataset, NetCDFSource
-from typing import Optional, get_args
-import dataclasses
+from appa2.grid import SUPPORTED_GRIDS, get_native_grid
+from appa2.grids_abc import BaseGrid
 
-from torch import Tensor
+
+NetCDFSource = str | Path | Sequence[str | Path]
+
+
+@dataclasses.dataclass(frozen=True)
+class SourceDimensions:
+    """Native NetCDF dimension names for one source, including the depth axis shared with its statistics and masks."""
+
+    grid: BaseGrid
+    time_dim: str = "time"
+    depth_dim: str | None = "depth"
+
+    @property
+    def horizontal_dims(self) -> tuple[str, str]:
+        """Native row and column dimensions in model node order."""
+        return self.grid.horizontal_dims
 
 
 @dataclasses.dataclass
 class dataset_config:
 
     grid: SUPPORTED_GRIDS
-    state_variables_path: Optional[NetCDFSource] | None
-    time_splits: list[tuple[str]]
+    state_variables_path: NetCDFSource | None
+    time_splits: list[tuple[str, str]]
+    state_dims: SourceDimensions
+    forcing_dims: SourceDimensions
     depth_levels: list[float]
     rearange_protocol: str = None
     rearange_protocol_inverse: str = None
@@ -47,7 +67,7 @@ class dataset_config:
     wet_mask_path: Optional[NetCDFSource] = None
     path_stat_state:  Optional[NetCDFSource] = None
     path_stat_forcing:  Optional[NetCDFSource] = None
-    depth_dim_name: Optional[str] = 'depth'
+    context_dims: SourceDimensions | None = None
 
     def __post_init__(self):
         self.grid = self.grid.lower()
@@ -62,18 +82,26 @@ class dataset_config:
                     "must be supplied."
                 )
 
-        if self.grid in get_args(RECTILINEAR_GRIDS):
-            self.dataset = StructuredGridDataset
-        elif self.grid == "riops":
-            self.dataset = RiopsDataset
-        else:
-            self.dataset = None
+        if self.context_dims is None:
+            self.context_dims = self.state_dims
+
+    def dataset(self, *args, **kwargs):
+        """Build the indexed loader with the source conventions selected for this grid."""
+        from .datasets import StructuredGridDataset
+
+        return StructuredGridDataset(
+            *args, state_dims=self.state_dims, forcing_dims=self.forcing_dims,
+            context_dims=self.context_dims, **kwargs,
+        )
 
 
-def get_dataset_specs(starting_grid: SUPPORTED_GRIDS):
+def get_dataset_specs(starting_grid: SUPPORTED_GRIDS) -> dataset_config:
+    """Select native ocean and ERA5 dimensions without inspecting files or guessing aliases."""
 
-    if starting_grid.lower() == "glorys_25":
-        
+    starting_grid = starting_grid.lower()
+    
+    if starting_grid == "glorys_25":
+        forcing_dims = SourceDimensions(get_native_grid("era5"), depth_dim=None)
         return dataset_config(
             grid = starting_grid,
             state_variables_path = PATH_GLORYS,
@@ -90,9 +118,11 @@ def get_dataset_specs(starting_grid: SUPPORTED_GRIDS):
             context_path = PATH_GLORYS_CONTEXT,
             path_stat_state = PATH_GLORYS_STAT_STATE,
             path_stat_forcing= PATH_GLORYS_STAT_FORCING,
-            depth_dim_name=GLORYS_DEPTH_DIM,
+            state_dims=SourceDimensions(get_native_grid(starting_grid), depth_dim=GLORYS_DEPTH_DIM),
+            forcing_dims=forcing_dims,
         )
-    elif starting_grid.lower() == "riops":
+    elif starting_grid == "riops":
+        forcing_dims = SourceDimensions(get_native_grid("era5"), depth_dim=None)
         return dataset_config(
             grid=starting_grid,
             state_variables_path=PATH_RIOPS,
@@ -109,7 +139,10 @@ def get_dataset_specs(starting_grid: SUPPORTED_GRIDS):
             context_path=PATH_RIOPS_CONTEXT,
             path_stat_state=PATH_RIOPS_STAT_STATE,
             path_stat_forcing=PATH_RIOPS_STAT_FORCING,
-            depth_dim_name=RIOPS_DEPTH_DIM,
+            state_dims=SourceDimensions(
+                get_native_grid(starting_grid), time_dim="time_counter", depth_dim=RIOPS_DEPTH_DIM,
+            ),
+            forcing_dims=forcing_dims,
         )
     else:
         raise ValueError(f"Unsupported starting grid: {starting_grid}")

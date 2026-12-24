@@ -151,4 +151,4 @@ GLORYS_DATASET_DATES_TEST = ("2022-01-01", "2022-12-31")
 RIOPS_DATASET_DATES_TRAINING = ("?", "?")
 RIOPS_DATASET_DATES_VALIDATION = ("?", "?")
 RIOPS_DEPTH_LEVELS = ["?"]
-RIOPS_DEPTH_DIM = "depth"  # RiopsDataset renames deptht to depth.
+RIOPS_DEPTH_DIM = "deptht"

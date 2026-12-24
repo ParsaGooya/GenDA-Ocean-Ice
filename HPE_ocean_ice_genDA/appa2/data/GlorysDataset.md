@@ -1,21 +1,26 @@
-# GlorysDataset internal attributes
+# StructuredGridDataset internal attributes
 
-Reference: `appa2/data/datasets.py`, class `GlorysDataset`.
+Reference: `appa2/data/datasets.py`, class `StructuredGridDataset`.
 
 The dataset retains metadata and file locations during initialization. Physical
 field values are loaded only when a sample is requested. State, context, and
-forcing tensors use `(time, channels, latitude, longitude)`; the DataLoader adds
-a leading batch dimension. Flattening latitude/longitude makes longitude vary
-fastest, matching `GlorysGrid.get_coords()` node order when coordinate values/order agree.
+forcing tensors use `(time, channels, rows, columns)`. The DataLoader adds
+a leading batch dimension. The last horizontal index varies fastest.
+Use `get_dataset_specs(grid).dataset(...)` to apply the source dimensions
+for the chosen grid. Both loaders also accept explicit `state_dims`,
+`context_dims` and `forcing_dims` as `SourceDimensions` objects.
 
 | Attribute | Type | Purpose |
 |---|---|---|
 | `dates` | `np.ndarray` of `datetime64[D]` | Complete daily axis between the inclusive requested start and end dates. |
 | `temporal_index` | `dict[str, dict[np.datetime64, tuple[str, int]]]` | Maps each dynamic variable and requested date to an absolute file path and its zero-based time position inside that file. |
 | `_static` | `dict[str, str]` | Maps variables without a time dimension to their file paths; these fields are repeated across sample dates. |
-| `_coords` | `dict[str, dict[str, np.ndarray]]` | Stores each variable's longitude, latitude, and optional selected depth coordinates, used for validation and output shapes. |
-| `_ocean_coords` | `dict[str, np.ndarray]` | Reference coordinates for state/context outputs. Their horizontal grids must match. For forcing-only datasets, falls back to the first forcing variable's coordinates. |
-| `_forcing_coords` | `dict[str, np.ndarray]` | Reference coordinates for forcing outputs, which may differ from the ocean grid. Falls back to `_ocean_coords` when forcing is disabled. |
+| `_dims` | `dict[str, SourceDimensions]` | Native time, optional depth and horizontal names for each variable. |
+| `_depth_coords` | `dict[str, np.ndarray or None]` | Selected levels per variable, checked across files. |
+| `ocean_grid` | `BaseGrid` | Native grid shared by state and context. Falls back to the forcing grid for forcing-only datasets. |
+| `forcing_grid` | `BaseGrid` | Native forcing grid. Falls back to the ocean grid when forcing is disabled. |
+| `_source_group` | `dict[str, str]` | Maps each requested variable to surface, depth, context or forcing. |
+| `_validated_sources` | `set[str]` | Sources whose first relevant file passed coordinate validation. Later files receive horizontal shape checks only. |
 | `_starts` | `np.ndarray` of integers | Positions in `dates` where selected complete trajectories begin. Dataset indices address this array, not necessarily every day when `num_samples` is used. |
 | `trajectory_size` | `int` | Number of time steps returned in each sample. |
 | `trajectory_dt` | `int` | Separation in days between successive fields within a trajectory. |
@@ -39,23 +44,23 @@ in memory and is rebuilt for each new dataset instance.
 
 This documentation was produced with the assistance of AI.
 
-## Comparing with GlorysDataset2
+## Comparing with StructuredGridDataset2
 
-Import `GlorysDataset2` from `appa2.data.datasets` and pass exactly the same
-arguments as `GlorysDataset`. Both return identical sample structures, daily
+Import `StructuredGridDataset2` from `appa2.data.datasets` and pass exactly the same
+arguments as `StructuredGridDataset`. Both return identical sample structures, daily
 trajectory starts, float32 channel ordering, depth selection, transforms, and
 native forcing grids.
 
 | Loader | Archive representation | Sample loading |
 |---|---|---|
-| `GlorysDataset` | Metadata-only date-to-file index and per-worker LRU file handles | Groups requested dates by file and reads selected slices without Dask |
-| `GlorysDataset2` | Lazy xarray DataArrays backed by Dask, with one-day time chunks | Selects the trajectory from concatenated/sorted arrays and computes the selected graph |
+| `StructuredGridDataset` | Metadata-only date-to-file index and per-worker LRU file handles | Groups requested dates by file and reads selected slices without Dask |
+| `StructuredGridDataset2` | Lazy xarray DataArrays backed by Dask, with one-day time chunks | Selects the trajectory from concatenated/sorted arrays and computes the selected graph |
 
 The second loader mirrors ERA5's lazy slicing/materialization approach while
-reading the GLORYS NetCDF layout. Its `dataset` attribute is a dictionary keyed
+reading native NetCDF layouts. Its `dataset` attribute is a dictionary keyed
 by variable, so forcing coordinates never align or expand the ocean grid.
 `max_open_files` is accepted but does not bound xarray's file manager cache.
-Neither loader preloads the full archive. `GlorysDataset2` does retain an archive
+Neither loader preloads the full archive. `StructuredGridDataset2` does retain an archive
 Dask graph; compare initialization time as well as repeated DataLoader throughput
 and memory with identical worker, batch, and shuffle settings. No performance
 winner is assumed without measurements on the actual archive.

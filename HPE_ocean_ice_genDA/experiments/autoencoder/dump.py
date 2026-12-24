@@ -92,7 +92,7 @@ def dump_to_latent(config):
             state_variables=STATE_VARIABLES,
             forcing_variables=FORCING_VARIABLES if len(FORCING_VARIABLES)>0 else None,
             depths=data_configs.depth_levels,
-            depth_dim_name=data_configs.depth_dim_name
+            depth_dim_name=data_configs.state_dims.depth_dim
         )
 
 

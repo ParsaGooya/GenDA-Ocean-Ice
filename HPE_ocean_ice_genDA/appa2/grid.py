@@ -242,11 +242,11 @@ class N320Grid(RectilinearGrid):
     def resolution(self) -> float:
         return 0.25
 
-    def get_coords(self) -> Tensor:
+    def get_axes(self) -> tuple[Tensor, Tensor]:
         lat = torch.linspace(90, -90, 721)
         lon = torch.linspace(0, 360 - 360 / 1440, 1440)
         lon[720:] = lon[720:] - 360
-        return torch.cartesian_prod(lat, lon)
+        return lat, lon
 
 
 class ERA5Grid(RectilinearGrid):
@@ -261,10 +261,10 @@ class ERA5Grid(RectilinearGrid):
     def resolution(self) -> float:
         return 0.25
 
-    def get_coords(self) -> Tensor:
+    def get_axes(self) -> tuple[Tensor, Tensor]:
         lat = torch.linspace(-90, 90, 721)
         lon = torch.linspace(-180, 179.75, 1440)
-        return torch.cartesian_prod(lat[lat >= self.min_lat], lon)
+        return lat[lat >= self.min_lat], lon
 
 
 class GlorysGrid(RectilinearGrid):
@@ -282,10 +282,10 @@ class GlorysGrid(RectilinearGrid):
     def resolution(self) -> float:
         return self.subsample / 12
 
-    def get_coords(self) -> Tensor:
+    def get_axes(self) -> tuple[Tensor, Tensor]:
         lat = -80 + torch.arange(0, 2041, self.subsample, dtype=torch.float64) / 12
         lon = -180 + torch.arange(0, 4320, self.subsample, dtype=torch.float64) / 12
-        return torch.cartesian_prod(lat[lat >= self.min_lat], lon).float()
+        return lat[lat >= self.min_lat].float(), lon.float()
 
 
 def get_native_grid(grid_name: SUPPORTED_GRIDS) -> BaseGrid:

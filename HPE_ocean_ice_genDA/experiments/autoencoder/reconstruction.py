@@ -87,7 +87,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
         state_variables=STATE_VARIABLES,
         forcing_variables=forcing_variables if len(forcing_variables)>0 else None,
         depths=specs.depth_levels,
-        depth_dim_name=specs.depth_dim_name,
+        depth_dim_name=specs.state_dims.depth_dim,
     )
 
     dataset = specs.dataset(
@@ -119,7 +119,7 @@ def evaluate_chunk(config, train_config, specs, model_path, interval, shard_path
         depth_variable_weights=loss.get("depth_variable_weights"),
         wet_mask_path=specs.wet_mask_path,
         levels=specs.depth_levels,
-        depth_dim_name=specs.depth_dim_name,
+        depth_dim_name=specs.state_dims.depth_dim,
         level_weighting_method=loss.get("level_weighting_method", "grid_size"),
         decay_scale=loss.get("decay_scale"),
     )

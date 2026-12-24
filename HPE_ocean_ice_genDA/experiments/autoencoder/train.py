@@ -189,7 +189,7 @@ def train(
         state_variables=STATE_VARIABLES,
         forcing_variables=FORCING_VARIABLES if len(FORCING_VARIABLES)>0 else None,
         depths=data_configs.depth_levels,
-        depth_dim_name=data_configs.depth_dim_name
+        depth_dim_name=data_configs.state_dims.depth_dim
     )
 
     ice_weight_ratio = cfg.loss.get("open_covered_sic_weight_ratio")
@@ -296,7 +296,7 @@ def train(
                     Path(wet_mask_path).expanduser(),
                     cfg.grids.main,
                     wet_mask_variable,
-                    data_configs.depth_dim_name,
+                    data_configs.state_dims.depth_dim,
                 )
             temp_path = archive_path.with_suffix(".partial.nc")
             wet_mask.to_netcdf(temp_path)
@@ -415,7 +415,7 @@ def train(
             ice_presence_threshold=cfg.loss.get("ice_presence_threshold", 0.0),
             ice_presence_weight=cfg.loss.get("ice_presence_weight", 1.0),
             depths=data_configs.depth_levels,
-            depth_dim_name=data_configs.depth_dim_name,
+            depth_dim_name=data_configs.state_dims.depth_dim,
         )
     model_loss = AELoss(
         criterion=cfg.loss.error,

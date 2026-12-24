@@ -350,9 +350,9 @@ Current public ocean methods accept raw forcing; they do not yet accept cached
 features. Changing grids changes geometry buffers;
 transfer across grids should preserve learned weights and rebuild geometry.
 
-## Indexed GLORYS loading
+## Indexed structured-grid loading
 
-`GlorysDataset` scans NetCDF metadata into an in-memory mapping from each
+`StructuredGridDataset` scans NetCDF metadata into an in-memory mapping from each
 variable/date to its file and time offset. Directories are searched recursively,
 so `root/variable/year/*.nc` is supported, as are individual files and sequences.
 No archive-wide Dask graph is built. All requested days must exist in every
@@ -360,9 +360,10 @@ dynamic variable; duplicates, missing dates and inconsistent grids raise errors.
 Static ocean context shares the state grid; forcing may use a different grid.
 
 ```python
-from appa2.data.datasets import GlorysDataset
+from appa2.data.data_config import get_dataset_specs
 
-samples = GlorysDataset(
+specs = get_dataset_specs("glorys_25")
+samples = specs.dataset(
     state_variables_path="/data/glorys",
     start_date="2010-01-01", end_date="2011-12-31",
     surface_variables=["zos"], depth_variables=["thetao", "so"],
@@ -374,13 +375,20 @@ state, context, time, forcing = samples[0]
 samples.close()
 ```
 
+`get_dataset_specs()` selects native source dimensions from the starting grid.
+GLORYS uses `time, depth, latitude, longitude`. RIOPS uses
+`time_counter, deptht, y, x` and paired navigation coordinates. Context shares
+the state grid by default. ERA5 forcing uses `time, latitude, longitude` for both
+configurations. Static fields omit time and repeat across the trajectory.
+Statistics and 3D masks use `state_dims.depth_dim` from the state source
+(`depth` for GLORYS and `deptht` for RIOPS). No input dimensions are renamed.
+
 Without forcing variables, the return remains `(state, context, time)`.
 Forcing is appended as the fourth element when enabled. Each field tensor has
-shape `(time, channels, latitude, longitude)`; depth is flattened into channels.
+shape `(time, channels, rows, columns)` with depth flattened into channels.
 The graph model expects flattened node/channel inputs, so the training adapter
 must transpose and flatten these tensors in the grid's coordinate order.
-`transform` still processes `(state, context)`; `forcing_transform` processes
-forcing independently. Use module-level picklable transforms with spawned workers.
+`transform` receives and returns `(state, forcing)`. Use module-level picklable transforms with spawned workers.
 
 Files are opened lazily with `chunks=None`; selected trajectories are loaded
 before tensor conversion. A least-recently-used cache bounds handles per worker.
