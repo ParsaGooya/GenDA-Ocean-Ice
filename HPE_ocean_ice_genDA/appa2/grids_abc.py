@@ -127,13 +127,22 @@ class CurvilinearGrid(BaseGrid):
     def __init__(self, grid_path: Path):
         self.grid_path = grid_path
 
-    def extract_navigation(self, ds: xr.Dataset | xr.DataArray) -> np.ndarray:
+    def _extract_navigation(self, ds: xr.Dataset | xr.DataArray) -> np.ndarray:
         """Extract the latitude and longitude of each curvilinear grid cell.
 
         Navigation consists of two 2D coordinate fields in degrees. Return
         float32 (latitude, longitude) pairs shaped (rows, columns, 2) in native
         grid order, with longitudes wrapped to [-180, 180).
         """
+        for key in self.navigation_names:
+            if (
+                key not in ds.coords
+                or ds[key].ndim != 2
+                or set(ds[key].dims) != set(self.horizontal_dims)
+            ):
+                raise ValueError(
+                    f"Expected a two-dimensional {key!r} coordinate on {self.horizontal_dims}."
+                )
         lat, lon = (ds[key].transpose(*self.horizontal_dims).values.astype("float64")
                     for key in self.navigation_names)
         if not lat.size or not np.isfinite(lat).all() or not np.isfinite(lon).all() or (abs(lat) > 90).any():
@@ -148,7 +157,7 @@ class CurvilinearGrid(BaseGrid):
     def horizontal_reference(self) -> dict[str, np.ndarray]:
         """Read the reference navigation from the native grid file."""
         with xr.open_dataset(self.grid_path) as ds:
-            return {"navigation": self.extract_navigation(ds)}
+            return {"navigation": self._extract_navigation(ds)}
 
     @property
     def horizontal_shape(self) -> tuple[int, int]:
@@ -157,7 +166,7 @@ class CurvilinearGrid(BaseGrid):
     def validate_file_horizontal_grid(self, ds: xr.Dataset | xr.DataArray) -> None:
         """Compare physical navigation at every native index, even when x/y lack labels."""
         expected = self.horizontal_reference["navigation"]
-        actual = self.extract_navigation(ds)
+        actual = self._extract_navigation(ds)
         if actual.shape != expected.shape or not np.allclose(actual, expected, atol=1e-4, rtol=0):
             raise ValueError("Navigation does not match the reference grid in native order.")
 
