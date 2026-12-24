@@ -16,13 +16,7 @@ from torch import Tensor
 from torch.utils.data import Dataset
 from typing import Callable, Optional, Sequence, Tuple, Union
 
-from .const import (
-    DATA_NAN_VALUE,
-    TOY_DATASET_DATES_TEST,
-    TOY_DATASET_DATES_TRAINING,
-    TOY_DATASET_DATES_VALIDATION,
-    TOY_DATASET_VARIABLES,
-)
+from .const import DATA_NAN_VALUE
 from .. import riops
 from ..date import assert_date_format, get_date_features
 from ..save import safe_load
@@ -826,6 +820,12 @@ def get_toy_datasets(
         kwargs: Keyword arguments passed to :class:`ERA5Dataset`.
     """
 
+    from .const import (
+        TOY_DATASET_DATES_TEST,
+        TOY_DATASET_DATES_TRAINING,
+        TOY_DATASET_DATES_VALIDATION,
+        TOY_DATASET_VARIABLES,
+    )
     from ..config import PATH_ERA5
 
     if variables is None:

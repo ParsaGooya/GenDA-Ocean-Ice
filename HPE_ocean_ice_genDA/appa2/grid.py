@@ -12,9 +12,11 @@ from typing import Final, Optional, Sequence, Literal, get_args
 
 
 
-SUPPORTED_GRIDS = Literal["glorys", "glorys_25", "era5", "riops"]
+# Geometry describes coordinate layout. Polar filtering is independent of layout.
+RECTILINEAR_GRIDS = Literal["glorys", "glorys_25", "era5"]
+CURVILINEAR_GRIDS = Literal["riops"]
+SUPPORTED_GRIDS = Literal[RECTILINEAR_GRIDS, CURVILINEAR_GRIDS]
 POLAR_GRIDS = Literal["riops", "glorys_25", "era5"]
-STRUCTURED_GRIDS = Literal["glorys_25", "era5"]
 GLORYS_MIN_LAT: Final[float] = 24.5
 GLORYS_25_MIN_LAT: Final[float] = 25
 ERA5_MIN_LAT: Final[float] = 25
@@ -217,13 +219,21 @@ class BaseGrid(ABC):
 
 
 class RiopsGrid(BaseGrid):
+    """CREG12 conventions for paired tracer coordinates and cell metrics."""
+
+    horizontal_dims = ("y", "x")
+    navigation_names = ("nav_lat", "nav_lon")
+    navigation = staticmethod(riops.navigation)
+    geometry = staticmethod(riops.geometry)
+    areas = staticmethod(riops.areas)
+
     # Nominal spacing only, never used for area weighting.
     @property
     def resolution(self) -> float:
         return 1 / 12
 
     def get_coords(self):
-        return torch.from_numpy(riops.geometry().reshape(-1, 2))
+        return torch.from_numpy(self.geometry().reshape(-1, 2))
 
 
 class N320Grid(BaseGrid):
@@ -280,14 +290,15 @@ class GlorysGrid(BaseGrid):
 
 
 def _wet_mask_grid(grid_name: SUPPORTED_GRIDS, wet_mask: DataArray) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Return paired coordinates, sorted axes, and wet flags."""
+    """Sort rectilinear axes and preserve native order for paired coordinates."""
     if grid_name not in get_args(SUPPORTED_GRIDS):
         raise ValueError(f"Unsupported wet-mask grid {grid_name!r}.")
-    if grid_name == "riops":
-        field = wet_mask.transpose("y", "x")
-        coords = torch.from_numpy(riops.navigation(field).reshape(-1, 2))
+    if grid_name in get_args(CURVILINEAR_GRIDS):
+        native = OriginalGrid(grid_name).grid
+        field = wet_mask.transpose(*native.horizontal_dims)
+        coords = torch.from_numpy(native.navigation(field).reshape(-1, 2))
         return coords, coords[:, 0], coords[:, 1], torch.tensor(field.values == 1)
-    if grid_name in get_args(STRUCTURED_GRIDS):
+    if grid_name in get_args(RECTILINEAR_GRIDS):
         field = wet_mask.transpose("latitude", "longitude")
         lat = torch.tensor(field.latitude.values, dtype=torch.float64)
         lon = torch.tensor(field.longitude.values, dtype=torch.float64)

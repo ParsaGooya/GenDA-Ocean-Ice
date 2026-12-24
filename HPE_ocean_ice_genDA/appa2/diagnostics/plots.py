@@ -6,9 +6,10 @@ import torch
 
 from matplotlib.figure import Figure
 from torch import Tensor
-from typing import Iterable, List, Optional, Sequence, Union
+from typing import get_args, Iterable, List, Optional, Sequence, Union
 
 from appa2.date import format_blanket_date
+from appa2.grid import CURVILINEAR_GRIDS, RECTILINEAR_GRIDS, OriginalGrid
 
 
 def plot_spheres_grid(
@@ -211,17 +212,16 @@ def plot_image_grid(
 class HorizontalGradientMagnitude:
     """Compute snapshot gradient magnitudes in field units per grid cell.
 
-    Coordinates are flattened (latitude, longitude) pairs in latitude-major
+    Coordinates are flattened (latitude, longitude) pairs in native row-major
     order, as returned by OriginalGrid.get_coords without a polar cap filter.
     """
 
     def __init__(self, grid: str, coords: Tensor):
         self.grid = grid
-        if grid == "riops":
-            from appa2 import riops
-            self.shape = riops.geometry().shape[:2]
+        if grid in get_args(CURVILINEAR_GRIDS):
+            self.shape = OriginalGrid(grid).grid.geometry().shape[:2]
             self.periodic_longitude = False
-        elif grid in ("glorys", "glorys_25"):
+        elif grid in get_args(RECTILINEAR_GRIDS):
             
             longitudes = coords[coords[:, 0] == coords[0, 0], 1].double()
             self.shape = (coords.shape[0] // longitudes.numel(), longitudes.numel())
@@ -234,13 +234,7 @@ class HorizontalGradientMagnitude:
             
     def __call__(self, panels: Tensor) -> Tensor:
 
-        if self.grid in ("glorys", "glorys_25", "riops"):
-            return self._regular_grid_gradient(panels)
-        else:
-            raise NotImplementedError(f"Snapshot gradients are not implemented for {self.grid!r}.")
-    
-    def _regular_grid_gradient(self, panels: Tensor) -> Tensor:
-        """Return gradients shaped (dates, 2, lat, lon) on shared valid stencils."""
+        """Return per-cell gradients on shared valid stencils in native row/column order."""
         if panels.ndim != 4 or panels.shape[-2:] != self.shape:
             raise ValueError(f"Expected panels with shape (dates, N, {self.shape[0]}, {self.shape[1]}).")
 

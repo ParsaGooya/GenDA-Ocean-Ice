@@ -23,7 +23,7 @@ from appa2.config import (
     PATH_RIOPS_STAT_STATE,
     PATH_RIOPS_WET_MASK,
 )
-from appa2.grid import SUPPORTED_GRIDS, STRUCTURED_GRIDS
+from appa2.grid import SUPPORTED_GRIDS, RECTILINEAR_GRIDS
 from appa2.data.datasets import StructuredGridDataset, RiopsDataset, NetCDFSource
 from typing import Optional, get_args
 import dataclasses
@@ -62,7 +62,7 @@ class dataset_config:
                     "must be supplied."
                 )
 
-        if self.grid in get_args(STRUCTURED_GRIDS):
+        if self.grid in get_args(RECTILINEAR_GRIDS):
             self.dataset = StructuredGridDataset
         elif self.grid == "riops":
             self.dataset = RiopsDataset
