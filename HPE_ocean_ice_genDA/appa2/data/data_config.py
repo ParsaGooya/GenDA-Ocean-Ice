@@ -3,7 +3,11 @@ from appa2.data.const import (
     GLORYS_DATASET_DATES_TRAINING,
     GLORYS_DATASET_DATES_VALIDATION,
     GLORYS_DEPTH_LEVELS,
-    GLORYS_DEPTH_DIM
+    GLORYS_DEPTH_DIM,
+    RIOPS_DATASET_DATES_TRAINING,
+    RIOPS_DATASET_DATES_VALIDATION,
+    RIOPS_DEPTH_LEVELS,
+    RIOPS_DEPTH_DIM,
 )
 from appa2.config import (
     PATH_GLORYS,
@@ -11,10 +15,16 @@ from appa2.config import (
     PATH_GLORYS_STAT_FORCING,
     PATH_GLORYS_STAT_STATE,
     PATH_GLORYS_CONTEXT,
-    PATH_GLORYS_25_WET_MASK
+    PATH_GLORYS_25_WET_MASK,
+    PATH_RIOPS,
+    PATH_RIOPS_FORCING,
+    PATH_RIOPS_CONTEXT,
+    PATH_RIOPS_STAT_FORCING,
+    PATH_RIOPS_STAT_STATE,
+    PATH_RIOPS_WET_MASK,
 )
 from appa2.grid import SUPPORTED_GRIDS, STRUCTURED_GRIDS
-from appa2.data.datasets import StructuredGridDataset, NetCDFSource
+from appa2.data.datasets import StructuredGridDataset, RiopsDataset, NetCDFSource
 from typing import Optional, get_args
 import dataclasses
 
@@ -54,6 +64,8 @@ class dataset_config:
 
         if self.grid in get_args(STRUCTURED_GRIDS):
             self.dataset = StructuredGridDataset
+        elif self.grid == "riops":
+            self.dataset = RiopsDataset
         else:
             self.dataset = None
 
@@ -80,7 +92,24 @@ def get_dataset_specs(starting_grid: SUPPORTED_GRIDS):
             path_stat_forcing= PATH_GLORYS_STAT_FORCING,
             depth_dim_name=GLORYS_DEPTH_DIM,
         )
-    elif starting_grid == "riops":
-        raise NotImplementedError("riops dataset is not implemented yet.")
+    elif starting_grid.lower() == "riops":
+        return dataset_config(
+            grid=starting_grid,
+            state_variables_path=PATH_RIOPS,
+            time_splits=[
+                RIOPS_DATASET_DATES_TRAINING,
+                RIOPS_DATASET_DATES_VALIDATION,
+                RIOPS_DATASET_DATES_VALIDATION,
+            ],
+            depth_levels=RIOPS_DEPTH_LEVELS,
+            rearange_protocol="B T Z Lat Lon -> (B T) (Lat Lon) Z",
+            rearange_protocol_inverse="(B T) (Lat Lon) Z -> B T Z Lat Lon",
+            wet_mask_path=PATH_RIOPS_WET_MASK,
+            forcing_path=PATH_RIOPS_FORCING,
+            context_path=PATH_RIOPS_CONTEXT,
+            path_stat_state=PATH_RIOPS_STAT_STATE,
+            path_stat_forcing=PATH_RIOPS_STAT_FORCING,
+            depth_dim_name=RIOPS_DEPTH_DIM,
+        )
     else:
         raise ValueError(f"Unsupported starting grid: {starting_grid}")

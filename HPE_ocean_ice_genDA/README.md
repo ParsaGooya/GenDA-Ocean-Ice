@@ -308,7 +308,7 @@ training still need verification on Castner; the ARM wheel cannot run on the Mac
 `GraphAE` accepts these additional constructor arguments:
 
 ```python
-forcing_grid="N_320",          # omit to keep the unconditional model
+forcing_grid="era5",          # omit to keep the unconditional model
 forcing_in_channels=3,         # e.g. temperature, eastward wind, northward wind
 forcing_pooling_area=[2, 2, 2], # one radius multiplier per ico_divisions entry
 forcing_pooling_method="distance",  # or "attention"

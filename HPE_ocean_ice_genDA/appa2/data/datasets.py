@@ -23,6 +23,7 @@ from .const import (
     TOY_DATASET_DATES_VALIDATION,
     TOY_DATASET_VARIABLES,
 )
+from .. import riops
 from ..date import assert_date_format, get_date_features
 from ..save import safe_load
 
@@ -353,13 +354,16 @@ class StructuredGridDataset(Dataset):
             raise ValueError(f"No NetCDF files found in {source!r}.")
         return sorted(files)
 
+    def _field(self, ds, name, *, indexing=False):
+        return ds[name]
+
     def _index_file(self, path: str, names: Sequence[str]) -> None:
         """Read coordinates only; record each date's file and positional offset."""
         with xr.open_dataset(path, chunks=None, cache=False) as ds:
             for name in names:
                 if name not in ds.data_vars:
                     continue
-                field = ds[name]
+                field = self._field(ds, name, indexing=True)
                 if not {'longitude', 'latitude'}.issubset(field.dims):
                     raise ValueError(f"{name!r} must have longitude and latitude dimensions.")
                 if set(field.dims) - {'time', 'depth', 'longitude', 'latitude'}:
@@ -383,7 +387,7 @@ class StructuredGridDataset(Dataset):
                 if name in self._static:
                     raise ValueError(f"Mixed static and dynamic sources for {name!r}.")
                 if not np.issubdtype(field.time.dtype, np.datetime64):
-                    raise ValueError("GLORYS time must decode to numpy datetime64.")
+                    raise ValueError("Dataset time must decode to numpy datetime64.")
                 dates = field.time.values.astype('datetime64[D]')
                 if np.isnat(dates).any() or len(np.unique(dates)) != len(dates):
                     raise ValueError(f"{name!r} must have at most one field per day.")
@@ -434,7 +438,7 @@ class StructuredGridDataset(Dataset):
                     requests.setdefault(path, []).append((output_position, position))
             values: Optional[np.ndarray] = None
             for path, positions in requests.items():
-                field = self._open_file(path)[name]
+                field = self._field(self._open_file(path), name)
                 if self.depths is not None and 'depth' in field.dims:
                     field = field.sel(**{"depth":self.depths})
                 if 'time' in field.dims:
@@ -501,6 +505,26 @@ class StructuredGridDataset(Dataset):
         state['_files'] = OrderedDict()
         state['_pid'] = None
         return state
+
+class RiopsDataset(StructuredGridDataset):
+    """Daily collocated T fields. Internal latitude/longitude axes are j/i indices."""
+
+    def __init__(self, *args, **kwargs):
+        self.navigation = riops.geometry()
+        self._checked_source = None
+        super().__init__(*args, **kwargs)
+        self._ocean_coords["navigation"] = self.navigation
+
+    def _field(self, ds, name, *, indexing=False):
+        field = ds[name]
+        if name in self.forcing_variables:
+            return field
+        if indexing and (self._checked_source is None or ds.encoding.get("source") != self._checked_source):
+            riops.check_grid(ds, self.navigation)
+            self._checked_source = ds.encoding.get("source")
+        aliases = {"y": "latitude", "x": "longitude", "deptht": "depth", "time_counter": "time"}
+        return field.rename({key: value for key, value in aliases.items() if key in field.dims})
+
 
 class StructuredGridDataset2(StructuredGridDataset):
     """GLORYS interface with ERA5-style lazy xarray/Dask trajectory loading.

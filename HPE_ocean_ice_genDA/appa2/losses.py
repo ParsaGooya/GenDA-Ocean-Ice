@@ -1,6 +1,7 @@
 """Physical/channel weights and masked losses for graph autoencoder training."""
 
 import math
+from appa2 import riops
 from pathlib import Path
 from typing import Literal, NamedTuple, Optional, Sequence, get_args
 
@@ -32,16 +33,9 @@ def _coordinates(grid_coords: Tensor) -> Tensor:
 
 
 def get_area_weights(grid: SUPPORTED_GRIDS) -> Tensor:
-    """Return cosine-latitude relative areas, shape (N,), in input node order.
-    Expects input coords of shape (N,2) being latitude and longitude per node.
-
-    Appropriate for regular, equally spaced latitude/longitude grids such as
-    N320Grid.get_coords() and GlorysGrid.get_coords(). This helper does not infer grid type.
-    For ORG, curvilinear riops or other unequal grids, supply actual cell areas
-    to get_weights instead. No normalization or artificial pole offset is used.
-    """
-    if grid in ['riops']:
-        raise NotImplementedError
+    """Return flattened RIOPS areas in m² or relative cosine weights on regular grids."""
+    if grid == "riops":
+        return riops.areas()
     else:
         coords, _ = OriginalGrid(grid).get_coords()
         # Double precision avoids negative float32 cosine values at the poles.
@@ -129,7 +123,9 @@ def get_weights(
     channel_weights = torch.cat([surface, (depth[:, None] * vertical[None, :]).flatten()])
     weights = channel_weights[:, None] * areas[None, :]
     if wet_mask_path is not None:
-        if grid in get_args(STRUCTURED_GRIDS):
+        if grid == "riops":
+            horizontal_dims = ("y", "x")
+        elif grid in get_args(STRUCTURED_GRIDS):
             horizontal_dims = ("latitude", "longitude")
         else:
             raise NotImplementedError()
@@ -147,14 +143,17 @@ def get_weights(
                 raise ValueError("Depth variables require a wet mask with a depth dimension.")
 
             dims = (depth_dim_name, *horizontal_dims) if depth_dim_name in field.dims else horizontal_dims
-            if set(field.dims) != set(dims) or any(dim not in field.indexes for dim in horizontal_dims):
-                raise ValueError("Wet mask must have latitude and longitude coordinates and an optional depth dimension.")
-            mask_coords = torch.cartesian_prod(
-                *(torch.tensor(field[dim].values, dtype=coords.dtype, device=device)
-                  for dim in horizontal_dims)
-            )
-            if not torch.equal(mask_coords, coords):
-                raise ValueError("Wet mask latitude and longitude coordinates must match the model grid in order.")
+            if grid == "riops":
+                riops.check_grid(ds, riops.geometry())
+            else:
+                if set(field.dims) != set(dims) or any(dim not in field.indexes for dim in horizontal_dims):
+                    raise ValueError("Wet mask must have latitude and longitude coordinates and an optional depth dimension.")
+                mask_coords = torch.cartesian_prod(
+                    *(torch.tensor(field[dim].values, dtype=coords.dtype, device=device)
+                      for dim in horizontal_dims)
+                )
+                if not torch.equal(mask_coords, coords):
+                    raise ValueError("Wet mask latitude and longitude coordinates must match the model grid in order.")
             field = field.transpose(*dims).load()
             if not bool((field.isnull() | field.isin([0, 1])).all()):
                 raise ValueError("Wet mask values must be 0, 1, or missing.")

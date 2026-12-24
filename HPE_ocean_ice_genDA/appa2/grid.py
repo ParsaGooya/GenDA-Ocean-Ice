@@ -1,6 +1,7 @@
 r"""Grid and mesh helpers."""
 
 import math
+from appa2 import riops
 from abc import ABC, abstractmethod
 import torch
 from xarray import DataArray
@@ -11,7 +12,7 @@ from typing import Final, Optional, Sequence, Literal, get_args
 
 
 
-SUPPORTED_GRIDS = Literal["n_320", "N_320", "glorys", "glorys_25", "era5", "riops"]
+SUPPORTED_GRIDS = Literal["glorys", "glorys_25", "era5", "riops"]
 POLAR_GRIDS = Literal["riops", "glorys_25", "era5"]
 STRUCTURED_GRIDS = Literal["glorys_25", "era5"]
 GLORYS_MIN_LAT: Final[float] = 24.5
@@ -19,7 +20,7 @@ GLORYS_25_MIN_LAT: Final[float] = 25
 ERA5_MIN_LAT: Final[float] = 25
 
 def latlon_to_xyz(grid: Tensor) -> Tensor:
-    r"""Converts a latitude-longitude grid to 3D cartesian coordinates.
+    r"""Converts a latitude-longitude grid to 3D cartes`ian coordinates.
 
     Reference:
         | GraphCast: Learning skillful medium-range global weather forecasting
@@ -215,6 +216,16 @@ class BaseGrid(ABC):
         """Return (latitude, longitude) pairs in native node order."""
 
 
+class RiopsGrid(BaseGrid):
+    # Nominal spacing only, never used for area weighting.
+    @property
+    def resolution(self) -> float:
+        return 1 / 12
+
+    def get_coords(self):
+        return torch.from_numpy(riops.geometry().reshape(-1, 2))
+
+
 class N320Grid(BaseGrid):
     """Legacy 0.25° grid with descending latitude and longitude starting at zero."""
 
@@ -272,6 +283,10 @@ def _wet_mask_grid(grid_name: SUPPORTED_GRIDS, wet_mask: DataArray) -> tuple[Ten
     """Return paired coordinates, sorted axes, and wet flags."""
     if grid_name not in get_args(SUPPORTED_GRIDS):
         raise ValueError(f"Unsupported wet-mask grid {grid_name!r}.")
+    if grid_name == "riops":
+        field = wet_mask.transpose("y", "x")
+        coords = torch.from_numpy(riops.navigation(field).reshape(-1, 2))
+        return coords, coords[:, 0], coords[:, 1], torch.tensor(field.values == 1)
     if grid_name in get_args(STRUCTURED_GRIDS):
         field = wet_mask.transpose("latitude", "longitude")
         lat = torch.tensor(field.latitude.values, dtype=torch.float64)
@@ -290,7 +305,21 @@ def _wet_mask_grid(grid_name: SUPPORTED_GRIDS, wet_mask: DataArray) -> tuple[Ten
 
 
 class WetMaskSampler:
-    """Reuse a spherical nearest-neighbor or distance based index over a rectilinear wet mask."""
+    """Sample a wet mask on a regular or curvilinear grid using spherical distances.
+
+    Both methods reject vertices farther than one nominal native grid spacing
+    from the nearest full-grid centre, including dry centres. This limits
+    extrapolation to a small buffer beyond the outermost centres. Coverage
+    is independent of the mesh level and pooling radius.
+
+    For covered vertices, "nearest" returns the combined mask flag of that
+    same nearest centre. "ocean_distance" instead checks whether any retained
+    wet centre lies within max_arc radians. A covered inland vertex can
+    therefore be retained even when its nearest centre is dry.
+
+    Both methods reuse a KDTree of full-grid unit vectors. "ocean_distance"
+    also builds a second tree over the filtered ocean centres.
+    """
 
     def __init__(
         self, grid_name: SUPPORTED_GRIDS, *, full_grid: Tensor, ocean_coords: Tensor,
@@ -303,51 +332,35 @@ class WetMaskSampler:
         """
         if method not in ("nearest", "ocean_distance"):
             raise NotImplementedError(f"Wet-mask selection method {method!r} is not implemented.")
-        if grid_name not in get_args(STRUCTURED_GRIDS):
-            raise NotImplementedError(f"Wet-mask coverage for {grid_name!r} is not implemented.")
         if mask.dtype != torch.bool or mask.shape != (len(full_grid),):
             raise ValueError("Expected one Boolean mask value per native grid point.")
 
         self.method = method
-        self._wet = mask
-        tree_coords = full_grid.double() if method == "nearest" else ocean_coords
-        self._tree_dtype = tree_coords.dtype
-        self._tree = KDTree(latlon_to_xyz(tree_coords))
-
-        lat = full_grid[:, 0].unique(sorted=True).double()
-        lon = full_grid[:, 1].unique(sorted=True).double()
-        lon = ((lon + 180) % 360 - 180).unique(sorted=True)
-        # Coverage extends half a grid cell beyond the outer centers.
-        self._lat_min = lat[0] - (lat[1] - lat[0]) / 2 if len(lat) > 1 else lat[0]
-        self._lat_max = lat[-1] + (lat[-1] - lat[-2]) / 2 if len(lat) > 1 else lat[-1]
-        circular_gaps = torch.cat((lon.diff(), lon[:1] + 360 - lon[-1:]))
-        # Start the covered arc just after the largest longitude gap.
-        start = (int(circular_gaps.argmax()) + 1) % len(lon)
-        arc = (lon.roll(-start) - lon[start]) % 360
-        left = arc[1] / 2 if len(arc) > 1 else 0.0
-        right = (arc[-1] - arc[-2]) / 2 if len(arc) > 1 else 0.0
-        self._lon_min = lon[start] - left
-        self._lon_width = arc[-1] + left + right
+        self._wet = mask.cpu()
+        spacing = math.radians(OriginalGrid(grid_name).resolution)
+        # Include points exactly one spacing away despite spherical conversion roundoff.
+        self._coverage_chord = arc_to_chord(spacing) + 8 * torch.finfo(torch.float64).eps
+        self._full_tree = KDTree(latlon_to_xyz(full_grid.detach().cpu().double()))
+        self._ocean_tree = (
+            KDTree(latlon_to_xyz(ocean_coords.detach().cpu().double()))
+            if method == "ocean_distance" else None
+        )
 
     def __call__(self, vertices: Tensor, *, max_arc: Optional[float] = None) -> Tensor:
-        """Return wet flags in vertex order, excluding points outside coverage."""
-        if self.method == "ocean_distance":
-            if max_arc is None or not 0 < max_arc <= math.pi:
-                raise ValueError("ocean_distance requires max_arc in (0, pi] radians.")
-        coords = vertices.detach().to(device="cpu", dtype=torch.float64)
-        lat, lon = coords.unbind(dim=-1)
-        ## Keep only within the masks boundaries:
-        covered = (lat >= self._lat_min) & (lat <= self._lat_max)
-        covered &= (lon - self._lon_min) % 360 <= self._lon_width + 1e-8
-        ####
-        keep = torch.zeros(len(coords), dtype=torch.bool)
+        """Check native coverage first, then apply the wet-cell selection rule."""
+        if self.method == "ocean_distance" and (max_arc is None or not 0 < max_arc <= math.pi):
+            raise ValueError("ocean_distance requires max_arc in (0, pi] radians.")
+
+        xyz = latlon_to_xyz(vertices.detach().to(device="cpu", dtype=torch.float64))
+        distances, indices = self._full_tree.query(xyz)
+        covered = torch.as_tensor(distances) <= self._coverage_chord
+        keep = torch.zeros_like(covered)
         if covered.any():
-            query_coords = coords[covered].to(dtype=self._tree_dtype)
-            distances, indices = self._tree.query(latlon_to_xyz(query_coords))
-            if self.method == "ocean_distance":
-                keep[covered] = torch.as_tensor(distances) <= arc_to_chord(max_arc)
+            if self._ocean_tree is None:
+                keep[covered] = self._wet[torch.as_tensor(indices)[covered]]
             else:
-                keep[covered] = self._wet[indices]
+                wet_distances, _ = self._ocean_tree.query(xyz[covered])
+                keep[covered] = torch.as_tensor(wet_distances) <= arc_to_chord(max_arc)
         return keep.to(vertices.device)
 
 
@@ -357,7 +370,7 @@ class OriginalGrid:
     def __init__(self, grid_name: SUPPORTED_GRIDS):
         self.grid_name = grid_name
         self.grid: BaseGrid
-        if grid_name in ("N_320", "n_320"):
+        if grid_name in ("n_320"):
             self.grid = N320Grid()
         elif grid_name == "glorys":
             self.grid = GlorysGrid()
@@ -366,7 +379,7 @@ class OriginalGrid:
         elif grid_name == "era5":
             self.grid = ERA5Grid(ERA5_MIN_LAT)
         elif grid_name == "riops":
-            raise NotImplementedError()
+            self.grid = RiopsGrid()
         else:
             raise ValueError(f"Unsupported grid {grid_name!r}.")
 
@@ -404,7 +417,14 @@ class OriginalGrid:
         self, full_grid: Tensor, wet_mask: Tensor, sampler: WetMaskSampler,
         polar_cap_filter: Optional[PolarCapFilter] = None,
     ) -> tuple[Tensor, Tensor]:
-        """Include dry nodes within one native spacing of polar-filtered ocean nodes."""
+        """Extend the retained native grid by one nominal spacing around wet centres.
+
+        Pass the original polar-filtered wet mask and its ocean_distance sampler.
+        Every candidate is a full-grid centre, so it passes the coverage check.
+        Only dry candidates inside the optional polar cap and within one spacing
+        of the original wet centres are added. Newly added cells do not seed
+        further extension. Return coordinates and a new mask in native order.
+        """
         if sampler.method != "ocean_distance":
             raise ValueError("Inland extension requires ocean_distance sampling.")
         candidates = ~wet_mask

@@ -71,7 +71,7 @@ def load_graph_wet_mask(
     """Load the named surface mask from NetCDF, selecting the shallowest level."""
     if grid_name not in get_args(SUPPORTED_GRIDS):
         raise ValueError(f"Unsupported wet-mask grid {grid_name!r}.")
-    if grid_name not in get_args(STRUCTURED_GRIDS):
+    if grid_name != "riops" and grid_name not in get_args(STRUCTURED_GRIDS):
         raise NotImplementedError(f"Graph wet-mask loading for {grid_name!r} is not implemented.")
     with xr.open_dataset(path) as dataset:
         field = dataset[variable]
@@ -79,6 +79,9 @@ def load_graph_wet_mask(
             if depth_dim not in field.coords or not field.sizes[depth_dim]:
                 raise ValueError(f"Wet mask requires a populated {depth_dim!r} coordinate.")
             field = field.sortby(depth_dim).isel({depth_dim: 0}, drop=True)
+        if grid_name == "riops":
+            field = field.assign_coords(nav_lat=dataset.nav_lat, nav_lon=dataset.nav_lon)
+            return field.transpose("y", "x").load()
         if set(field.dims) != {"latitude", "longitude"}:
             raise ValueError("The graph wet mask must have latitude and longitude dimensions.")
         return field.transpose("latitude", "longitude").load()

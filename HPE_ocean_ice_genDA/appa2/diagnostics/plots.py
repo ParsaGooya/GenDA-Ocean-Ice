@@ -217,7 +217,11 @@ class HorizontalGradientMagnitude:
 
     def __init__(self, grid: str, coords: Tensor):
         self.grid = grid
-        if grid in ("glorys", "glorys_25"):
+        if grid == "riops":
+            from appa2 import riops
+            self.shape = riops.geometry().shape[:2]
+            self.periodic_longitude = False
+        elif grid in ("glorys", "glorys_25"):
             
             longitudes = coords[coords[:, 0] == coords[0, 0], 1].double()
             self.shape = (coords.shape[0] // longitudes.numel(), longitudes.numel())
@@ -230,7 +234,7 @@ class HorizontalGradientMagnitude:
             
     def __call__(self, panels: Tensor) -> Tensor:
 
-        if self.grid in ("glorys", "glorys_25"):
+        if self.grid in ("glorys", "glorys_25", "riops"):
             return self._regular_grid_gradient(panels)
         else:
             raise NotImplementedError(f"Snapshot gradients are not implemented for {self.grid!r}.")

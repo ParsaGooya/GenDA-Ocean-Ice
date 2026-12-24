@@ -183,7 +183,7 @@ class GraphAE(nn.Module):
         and <-S-> are `S` self-attention blocks on the query grid.
         The auto-encoder is structured as
 
-        N_320 => N_320                                                -- N_320 => N_320
+        glorys => glorys                                                -- glorys => glorys
                     |                                                 |
                     -- ICO-x                                      -- ICO-x
                             |                                     |
@@ -233,7 +233,7 @@ class GraphAE(nn.Module):
         self_attention_hops: Optional[Sequence[int]] = None,
         polar_cap_filter_longitude_bands: Optional[Sequence[float]] = None,
         polar_cap_filter_min_latitudes: Optional[Sequence[float]] = None,
-        starting_grid: SUPPORTED_GRIDS = "n_320",
+        starting_grid: SUPPORTED_GRIDS = "glorys",
         saturation: str = "softclip2",
         saturation_bound: float = 5.0,
         noise_level: float = 0.0,

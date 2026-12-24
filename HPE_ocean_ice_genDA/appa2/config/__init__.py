@@ -23,3 +23,12 @@ PATH_GLORYS_STAT_STATE = DATA / "glorys" / "stats" / "state_forcing_stats.nc"
 
 PATH_GLORYS_WET_MASK = DATA / "glorys" / "static" / "glorys_bathymetry_mask.nc"
 PATH_GLORYS_25_WET_MASK = DATA / "glorys" / "static_25" / "glorys_mask_3D.nc"
+
+# RIOPS — replace each placeholder with the corresponding directory or file.
+PATH_RIOPS = Path("?")
+PATH_RIOPS_FORCING = Path("?")
+PATH_RIOPS_CONTEXT = Path("?")
+PATH_RIOPS_STAT_FORCING = Path("?")
+PATH_RIOPS_STAT_STATE = Path("?")
+PATH_RIOPS_WET_MASK = Path("?")
+PATH_RIOPS_GRID = Path("?")
