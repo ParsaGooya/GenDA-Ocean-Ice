@@ -13,7 +13,7 @@ import gc
 from einops import rearrange
 from math import ceil
 from tqdm import trange
-from typing import Sequence, get_args
+from typing import Sequence
 from functools import partial
 from omegaconf import DictConfig, OmegaConf, open_dict
 
@@ -37,7 +37,7 @@ from appa2.data.const import (
 from appa2.data.dataloaders import get_dataloader, prepare_batch
 from appa2.data.transforms import StandardizeTransform
 from appa2.diagnostics.plots import HorizontalGradientMagnitude, plot_image_grid
-from appa2.grid import RECTILINEAR_GRIDS, OriginalGrid
+from appa2.grid import get_native_grid
 from appa2.losses import AELoss, dynamic_ice_loss_config, get_weights, get_area_weights
 from appa2.optim import get_optimizer, safe_gd_step
 
@@ -175,12 +175,11 @@ def train(
 
 
     data_configs = get_dataset_specs(cfg.grids.main)
+    native_grid = get_native_grid(data_configs.grid)
     snapshot_gradient_calculator = None
     if snapshot_grad_variables:
         if rank == 0:
-            coords, _ = OriginalGrid(data_configs.grid).get_coords()
-            snapshot_gradient_calculator = HorizontalGradientMagnitude(data_configs.grid, coords)
-            del coords, _
+            snapshot_gradient_calculator = HorizontalGradientMagnitude(data_configs.grid, native_grid.get_coords())
 
     has_forcing = cfg.grids.get("forcing", None) is not None
     FORCING_VARIABLES = ATM_FORCING_VARIABLES if has_forcing else []
@@ -698,7 +697,7 @@ def train(
                     selected = [first_by_date[date] for date in dates]
                     snapshots = snapshot_candidates[selected]
                     del snapshot_candidates
-                    origin = "lower" if data_configs.grid in get_args(RECTILINEAR_GRIDS) else None
+                    origin = native_grid.plot_origin
 
                     log_snapshots_plots(
                         logs=logs,

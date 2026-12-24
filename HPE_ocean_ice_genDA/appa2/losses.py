@@ -2,7 +2,7 @@
 
 import math
 from pathlib import Path
-from typing import Literal, NamedTuple, Optional, Sequence, get_args
+from typing import Literal, NamedTuple, Optional, Sequence
 
 import torch
 import xarray as xr
@@ -10,7 +10,7 @@ from torch import Tensor, nn
 
 from appa2.data.const import GLORYS_DEPTH_LEVELS
 from appa2.data.transforms import StandardizeTransform
-from appa2.grid import SUPPORTED_GRIDS, RECTILINEAR_GRIDS, CURVILINEAR_GRIDS, OriginalGrid
+from appa2.grid import SUPPORTED_GRIDS, get_native_grid
 
 
 class AELossOutput(NamedTuple):
@@ -33,14 +33,7 @@ def _coordinates(grid_coords: Tensor) -> Tensor:
 
 def get_area_weights(grid: SUPPORTED_GRIDS) -> Tensor:
     """Use native curvilinear areas or cosine weights for the current uniform lat/lon grids."""
-    if grid in get_args(CURVILINEAR_GRIDS):
-        return OriginalGrid(grid).grid.areas()
-    else:
-        coords, _ = OriginalGrid(grid).get_coords()
-        # Double precision avoids negative float32 cosine values at the poles.
-        areas = torch.deg2rad(coords[:, 0].double()).cos().clamp_min(0)
-        areas = torch.where(coords[:, 0].abs() == 90, 0., areas)
-        return areas.float()
+    return get_native_grid(grid).areas()
 
 
 def get_weights(
@@ -79,8 +72,8 @@ def get_weights(
     Areas, variable weights and vertical factors are multiplied without global
     normalization; AELoss normalizes over included weights at runtime.
     """
-    native = OriginalGrid(grid)
-    coords, _ = native.get_coords()
+    native = get_native_grid(grid)
+    coords = native.get_coords()
     device, n = coords.device, len(coords)
 
     ns, nd = len(surface_variables), len(depth_variables)
@@ -123,13 +116,7 @@ def get_weights(
     channel_weights = torch.cat([surface, (depth[:, None] * vertical[None, :]).flatten()])
     weights = channel_weights[:, None] * areas[None, :]
     if wet_mask_path is not None:
-        if grid in get_args(CURVILINEAR_GRIDS):
-            horizontal_dims = native.grid.horizontal_dims
-        elif grid in get_args(RECTILINEAR_GRIDS):
-            horizontal_dims = ("latitude", "longitude")
-        else:
-            raise NotImplementedError()
-        
+        horizontal_dims = native.horizontal_dims
         with xr.open_dataset(wet_mask_path) as ds:
             field = ds[wet_mask_name]
             if depth_dim_name in field.dims:
@@ -143,22 +130,7 @@ def get_weights(
                 raise ValueError("Depth variables require a wet mask with a depth dimension.")
 
             dims = (depth_dim_name, *horizontal_dims) if depth_dim_name in field.dims else horizontal_dims
-            if grid in get_args(CURVILINEAR_GRIDS):
-                navigation = torch.from_numpy(native.grid.navigation(ds))
-                expected_shape = tuple(field.sizes[dim] for dim in horizontal_dims)
-                if navigation.shape[:2] != expected_shape or not torch.allclose(
-                    navigation.reshape(-1, 2).to(coords), coords, atol=1e-4, rtol=0,
-                ):
-                    raise ValueError("Wet-mask navigation must match the native grid in order.")
-            else:
-                if set(field.dims) != set(dims) or any(dim not in field.indexes for dim in horizontal_dims):
-                    raise ValueError("Wet mask must have latitude and longitude coordinates and an optional depth dimension.")
-                mask_coords = torch.cartesian_prod(
-                    *(torch.tensor(field[dim].values, dtype=coords.dtype, device=device)
-                      for dim in horizontal_dims)
-                )
-                if not torch.equal(mask_coords, coords):
-                    raise ValueError("Wet mask latitude and longitude coordinates must match the model grid in order.")
+            native.validate_mask(ds, field, coords)
             field = field.transpose(*dims).load()
             if not bool((field.isnull() | field.isin([0, 1])).all()):
                 raise ValueError("Wet mask values must be 0, 1, or missing.")

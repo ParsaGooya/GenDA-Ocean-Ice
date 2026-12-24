@@ -1,15 +1,18 @@
 r"""Grid and mesh helpers."""
 
 import math
-from appa2 import riops
-from abc import ABC, abstractmethod
-import torch
-from xarray import DataArray
+from pathlib import Path
+from typing import Final, Optional, Sequence, Literal
 
+import numpy as np
+import torch
+import xarray as xr
 from scipy.spatial import KDTree
 from torch import LongTensor, Tensor
-from typing import Final, Optional, Sequence, Literal, get_args
+from xarray import DataArray
 
+from appa2 import config
+from appa2.grids_abc import BaseGrid, CurvilinearGrid, RectilinearGrid
 
 
 # Geometry describes coordinate layout. Polar filtering is independent of layout.
@@ -205,38 +208,34 @@ def create_ORG(N: int) -> Tensor:
     return torch.concatenate(vertices)
 
 
-class BaseGrid(ABC):
-    """Native grid geometry in degrees."""
+class RiopsGrid(CurvilinearGrid):
+    """CREG12 tracer coordinates and physical cell areas."""
 
-    @property
-    @abstractmethod
-    def resolution(self) -> float:
-        """Nominal latitude spacing in degrees."""
-
-    @abstractmethod
-    def get_coords(self) -> Tensor:
-        """Return (latitude, longitude) pairs in native node order."""
-
-
-class RiopsGrid(BaseGrid):
-    """CREG12 conventions for paired tracer coordinates and cell metrics."""
-
-    horizontal_dims = ("y", "x")
     navigation_names = ("nav_lat", "nav_lon")
-    navigation = staticmethod(riops.navigation)
-    geometry = staticmethod(riops.geometry)
-    areas = staticmethod(riops.areas)
 
-    # Nominal spacing only, never used for area weighting.
+    def __init__(self, grid_path: Path | None = None):
+        super().__init__(config.PATH_RIOPS_GRID if grid_path is None else grid_path)
+
     @property
     def resolution(self) -> float:
         return 1 / 12
 
-    def get_coords(self):
-        return torch.from_numpy(self.geometry().reshape(-1, 2))
+    def areas(self) -> Tensor:
+        """Return tracer areas in m², using horizontal scale factors if needed."""
+        with xr.open_dataset(self.grid_path) as ds:
+            if "cell_area" in ds:
+                area = ds.cell_area
+            elif {"e1t", "e2t"} <= set(ds.variables):
+                area = ds.e1t * ds.e2t
+            else:
+                raise ValueError("RIOPS area weighting requires cell_area or e1t and e2t in grid.nc.")
+            values = area.transpose(*self.horizontal_dims).values
+            if not np.isfinite(values).all() or (values < 0).any() or not (values > 0).any():
+                raise ValueError("Invalid RIOPS cell areas.")
+            return torch.tensor(values.flatten(), dtype=torch.float32)
 
 
-class N320Grid(BaseGrid):
+class N320Grid(RectilinearGrid):
     """Legacy 0.25° grid with descending latitude and longitude starting at zero."""
 
     @property
@@ -250,7 +249,7 @@ class N320Grid(BaseGrid):
         return torch.cartesian_prod(lat, lon)
 
 
-class ERA5Grid(BaseGrid):
+class ERA5Grid(RectilinearGrid):
     """Regular ERA5 grid in ascending latitude and longitude order."""
 
     def __init__(self, min_lat: float = -90.0):
@@ -268,7 +267,7 @@ class ERA5Grid(BaseGrid):
         return torch.cartesian_prod(lat[lat >= self.min_lat], lon)
 
 
-class GlorysGrid(BaseGrid):
+class GlorysGrid(RectilinearGrid):
     """GLORYS grid with a common stride along both axes."""
 
     def __init__(self, min_lat: float = GLORYS_MIN_LAT, subsample: int = 1):
@@ -289,30 +288,19 @@ class GlorysGrid(BaseGrid):
         return torch.cartesian_prod(lat[lat >= self.min_lat], lon).float()
 
 
-def _wet_mask_grid(grid_name: SUPPORTED_GRIDS, wet_mask: DataArray) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Sort rectilinear axes and preserve native order for paired coordinates."""
-    if grid_name not in get_args(SUPPORTED_GRIDS):
-        raise ValueError(f"Unsupported wet-mask grid {grid_name!r}.")
-    if grid_name in get_args(CURVILINEAR_GRIDS):
-        native = OriginalGrid(grid_name).grid
-        field = wet_mask.transpose(*native.horizontal_dims)
-        coords = torch.from_numpy(native.navigation(field).reshape(-1, 2))
-        return coords, coords[:, 0], coords[:, 1], torch.tensor(field.values == 1)
-    if grid_name in get_args(RECTILINEAR_GRIDS):
-        field = wet_mask.transpose("latitude", "longitude")
-        lat = torch.tensor(field.latitude.values, dtype=torch.float64)
-        lon = torch.tensor(field.longitude.values, dtype=torch.float64)
-        lat, lat_order = lat.sort()
-        lon, lon_order = ((lon + 180) % 360 - 180).sort()
-        for axis in (lat, lon):
-            if not axis.numel() or not axis.isfinite().all() or (axis.diff() <= 0).any():
-                raise ValueError("Wet-mask coordinates must be finite, nonempty and unique.")
-        wet = torch.tensor(field.values == 1)[lat_order][:, lon_order]
-        coords = torch.cartesian_prod(lat, lon)
-    else:
-        raise NotImplementedError(f"Wet-mask coordinates for {grid_name!r} are not implemented.")
-
-    return coords, lat, lon, wet
+def get_native_grid(grid_name: SUPPORTED_GRIDS) -> BaseGrid:
+    """Construct the native geometry without loading coordinates or applying filters."""
+    if grid_name == "n_320":
+        return N320Grid()
+    if grid_name == "glorys":
+        return GlorysGrid()
+    if grid_name == "glorys_25":
+        return GlorysGrid(GLORYS_25_MIN_LAT, subsample=3)
+    if grid_name == "era5":
+        return ERA5Grid(ERA5_MIN_LAT)
+    if grid_name == "riops":
+        return RiopsGrid()
+    raise ValueError(f"Unsupported grid {grid_name!r}.")
 
 
 class WetMaskSampler:
@@ -348,7 +336,7 @@ class WetMaskSampler:
 
         self.method = method
         self._wet = mask.cpu()
-        spacing = math.radians(OriginalGrid(grid_name).resolution)
+        spacing = math.radians(get_native_grid(grid_name).resolution)
         # Include points exactly one spacing away despite spherical conversion roundoff.
         self._coverage_chord = arc_to_chord(spacing) + 8 * torch.finfo(torch.float64).eps
         self._full_tree = KDTree(latlon_to_xyz(full_grid.detach().cpu().double()))
@@ -380,19 +368,7 @@ class OriginalGrid:
 
     def __init__(self, grid_name: SUPPORTED_GRIDS):
         self.grid_name = grid_name
-        self.grid: BaseGrid
-        if grid_name in ("n_320"):
-            self.grid = N320Grid()
-        elif grid_name == "glorys":
-            self.grid = GlorysGrid()
-        elif grid_name == "glorys_25":
-            self.grid = GlorysGrid(GLORYS_25_MIN_LAT, subsample=3)
-        elif grid_name == "era5":
-            self.grid = ERA5Grid(ERA5_MIN_LAT)
-        elif grid_name == "riops":
-            self.grid = RiopsGrid()
-        else:
-            raise ValueError(f"Unsupported grid {grid_name!r}.")
+        self.grid = get_native_grid(grid_name)
 
     @property
     def resolution(self) -> float:
@@ -412,13 +388,7 @@ class OriginalGrid:
             else torch.ones(len(coord), dtype=torch.bool)
         )
         if wet_mask is not None:
-            mask_coords, _, _, wet = _wet_mask_grid(self.grid_name, wet_mask)
-            mask_coords = mask_coords.to(coord)
-            if mask_coords.shape != coord.shape or not torch.allclose(
-                mask_coords, coord, atol=1e-4, rtol=0,
-            ):
-                raise ValueError("Wet-mask coordinates do not match the full native grid.")
-            mask = mask & wet.flatten()
+            mask = mask & self.grid.wet_mask(wet_mask, coord)
 
         if return_full_grid:
             return coord[mask], mask, coord

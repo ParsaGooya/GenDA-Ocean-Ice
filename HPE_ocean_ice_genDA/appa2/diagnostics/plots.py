@@ -6,10 +6,10 @@ import torch
 
 from matplotlib.figure import Figure
 from torch import Tensor
-from typing import get_args, Iterable, List, Optional, Sequence, Union
+from typing import Iterable, List, Optional, Sequence, Union
 
 from appa2.date import format_blanket_date
-from appa2.grid import CURVILINEAR_GRIDS, RECTILINEAR_GRIDS, OriginalGrid
+from appa2.grid import get_native_grid
 
 
 def plot_spheres_grid(
@@ -218,22 +218,9 @@ class HorizontalGradientMagnitude:
 
     def __init__(self, grid: str, coords: Tensor):
         self.grid = grid
-        if grid in get_args(CURVILINEAR_GRIDS):
-            self.shape = OriginalGrid(grid).grid.geometry().shape[:2]
-            self.periodic_longitude = False
-        elif grid in get_args(RECTILINEAR_GRIDS):
-            
-            longitudes = coords[coords[:, 0] == coords[0, 0], 1].double()
-            self.shape = (coords.shape[0] // longitudes.numel(), longitudes.numel())
-            self.periodic_longitude = False
-            if longitudes.numel() >= 3:
-                spacing = (longitudes[-1] - longitudes[0]).abs() / (longitudes.numel() - 1)
-                self.periodic_longitude = abs(spacing.item() * longitudes.numel() - 360) < 1e-3
-        else:
-            raise NotImplementedError(f"Snapshot gradients are not implemented for {grid!r}.")
-            
-    def __call__(self, panels: Tensor) -> Tensor:
+        self.shape, self.periodic_longitude = get_native_grid(grid).layout(coords)
 
+    def __call__(self, panels: Tensor) -> Tensor:
         """Return per-cell gradients on shared valid stencils in native row/column order."""
         if panels.ndim != 4 or panels.shape[-2:] != self.shape:
             raise ValueError(f"Expected panels with shape (dates, N, {self.shape[0]}, {self.shape[1]}).")

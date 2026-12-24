@@ -17,7 +17,7 @@ from torch.utils.data import Dataset
 from typing import Callable, Optional, Sequence, Tuple, Union
 
 from .const import DATA_NAN_VALUE
-from .. import riops
+from ..grid import RiopsGrid
 from ..date import assert_date_format, get_date_features
 from ..save import safe_load
 
@@ -504,7 +504,8 @@ class RiopsDataset(StructuredGridDataset):
     """Daily collocated T fields. Internal latitude/longitude axes are j/i indices."""
 
     def __init__(self, *args, **kwargs):
-        self.navigation = riops.geometry()
+        self.native_grid = RiopsGrid()
+        self.navigation = self.native_grid.geometry()
         self._checked_source = None
         super().__init__(*args, **kwargs)
         self._ocean_coords["navigation"] = self.navigation
@@ -514,7 +515,7 @@ class RiopsDataset(StructuredGridDataset):
         if name in self.forcing_variables:
             return field
         if indexing and (self._checked_source is None or ds.encoding.get("source") != self._checked_source):
-            riops.check_grid(ds, self.navigation)
+            self.native_grid.check_grid(ds, self.navigation)
             self._checked_source = ds.encoding.get("source")
         aliases = {"y": "latitude", "x": "longitude", "deptht": "depth", "time_counter": "time"}
         return field.rename({key: value for key, value in aliases.items() if key in field.dims})
