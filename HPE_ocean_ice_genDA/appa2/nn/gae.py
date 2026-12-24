@@ -310,7 +310,7 @@ class GraphAE(nn.Module):
         # Regional meshes used by attention.
         native_grid = OriginalGrid(starting_grid)
         grid, mask, full_grid = native_grid.get_coords(
-            polar_cap_filter=self.polar_cap_filter, wet_mask=wet_mask, return_full_grid=True,
+            polar_cap_filter=self.polar_cap_filter, wet_mask_ds=wet_mask, return_full_grid=True,
         )
         wet_sampler = (
             WetMaskSampler(

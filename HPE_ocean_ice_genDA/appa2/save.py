@@ -68,11 +68,22 @@ def load_graph_wet_mask(
     variable: str,
     depth_dim: str | None = None,
 ) -> xr.DataArray:
-    """Load the named surface mask from NetCDF, selecting the shallowest level."""
+    """Load the named surface mask from NetCDF, selecting the shallowest level.
+
+    Curvilinear masks must already carry navigation coordinates.
+    """
     if grid_name not in get_args(SUPPORTED_GRIDS):
         raise ValueError(f"Unsupported wet-mask grid {grid_name!r}.")
-    with xr.open_dataset(path) as dataset:
-        return get_native_grid(grid_name).extract_surface_mask(dataset, variable, depth_dim)
+    horizontal_dims = get_native_grid(grid_name).horizontal_dims
+    with xr.open_dataset(path) as ds:
+        field = ds[variable]
+        if depth_dim is not None and depth_dim in field.dims:
+            if depth_dim not in field.coords or not field.sizes[depth_dim]:
+                raise ValueError(f"Wet mask requires a populated {depth_dim!r} coordinate.")
+            field = field.sortby(depth_dim).isel({depth_dim: 0}, drop=True)
+        if set(field.dims) != set(horizontal_dims):
+            raise ValueError(f"Expected surface mask dimensions {horizontal_dims}.")
+        return field.transpose(*horizontal_dims).load()
 
 
 def archive_auto_encoder(source: Path, destination: Path, checkpoint: str) -> None:

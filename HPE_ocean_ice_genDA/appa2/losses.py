@@ -57,7 +57,7 @@ def get_weights(
     levels of each depth variable. Variable weights default to one. Horizontal
     area_per_grid has shape (N,), defaults to one, and may use any consistent
     area units. Areas are divided by their maximum before masking. All-zero
-    areas remain zero. Output stays on the grid coordinate device and retains node order.
+    areas remain zero. Output is on the CPU in native node order.
 
     levels are depth centres in metres, positive downward, in dataset channel
     order. grid_size methods estimates layer thickness from midpoint boundaries, with
@@ -68,14 +68,15 @@ def get_weights(
     Disabled level weighting uses ones. Surface level factors are always one.
 
     wet_mask_path points to a NetCDF mask with 1 for wet cells and 0 for dry
-    cells. Missing values are treated as dry. The mask is repeated for each
+    cells. Curvilinear masks must include navigation coordinates on the mask
+    variable. Missing values are treated as dry. The mask is repeated for each
     depth variable, and surface variables use the shallowest selected level.
     Areas, variable weights and vertical factors are multiplied without global
     normalization; AELoss normalizes over included weights at runtime.
     """
     native = get_native_grid(grid)
-    coords = native.get_coords()
-    device, n = coords.device, len(coords)
+    n = math.prod(native.horizontal_shape)
+    device = torch.device("cpu")
 
     ns, nd = len(surface_variables), len(depth_variables)
     if not ns + nd:
@@ -122,7 +123,7 @@ def get_weights(
     if wet_mask_path is not None:
         horizontal_dims = native.horizontal_dims
         with xr.open_dataset(wet_mask_path) as ds:
-            field = native.extract_mask_field(ds, wet_mask_name)
+            field = ds[wet_mask_name]
             if depth_dim_name in field.dims:
                 if depth_dim_name not in field.indexes:
                     raise ValueError("Wet mask must have a depth coordinate.")

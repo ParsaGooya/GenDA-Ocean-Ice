@@ -29,14 +29,10 @@ class BaseGrid(ABC):
     def areas(self) -> Tensor:
         """Return one nonnegative area weight per native node."""
 
-    @cached_property
-    def horizontal_reference(self) -> dict[str, np.ndarray]:
-        """Load native coordinates once per grid instance, shared by all its datasets."""
-        return self.get_horizontal_reference()
-
+    @property
     @abstractmethod
-    def get_horizontal_reference(self) -> dict[str, np.ndarray]:
-        """Return the graph's native axes or navigation, independent of source files."""
+    def horizontal_reference(self) -> dict[str, np.ndarray]:
+        """Native axes or navigation shared by datasets using this grid instance."""
 
     @property
     @abstractmethod
@@ -46,23 +42,6 @@ class BaseGrid(ABC):
     @abstractmethod
     def validate_file_horizontal_grid(self, ds: xr.Dataset | xr.DataArray) -> None:
         """Reject a source whose horizontal coordinates differ in value, shape or node order."""
-
-    def extract_mask_field(self, ds: xr.Dataset, variable: str) -> xr.DataArray:
-        """Select the mask with its horizontal coordinates at all depths."""
-        return ds[variable]
-
-    def extract_surface_mask(
-        self, ds: xr.Dataset, variable: str, depth_dim: str | None = None,
-    ) -> xr.DataArray:
-        """Load a 2D mask in native order, selecting the smallest depth if present."""
-        field = self.extract_mask_field(ds, variable)
-        if depth_dim is not None and depth_dim in field.dims:
-            if depth_dim not in field.coords or not field.sizes[depth_dim]:
-                raise ValueError(f"Wet mask requires a populated {depth_dim!r} coordinate.")
-            field = field.sortby(depth_dim).isel({depth_dim: 0}, drop=True)
-        if set(field.dims) != set(self.horizontal_dims):
-            raise ValueError(f"Expected surface mask dimensions {self.horizontal_dims}.")
-        return field.transpose(*self.horizontal_dims).load()
 
     @abstractmethod
     def get_wet_mask_tensor(self, field: xr.DataArray) -> Tensor:
@@ -87,7 +66,8 @@ class RectilinearGrid(BaseGrid):
     def get_coords(self) -> Tensor:
         return torch.cartesian_prod(*(torch.from_numpy(self.horizontal_reference[d]) for d in self.horizontal_dims))
 
-    def get_horizontal_reference(self):
+    @cached_property
+    def horizontal_reference(self) -> dict[str, np.ndarray]:
         """Keep just the two native axes instead of materializing every node pair."""
         return {d: axis.numpy() for d, axis in zip(self.horizontal_dims, self.get_axes())}
 
@@ -147,26 +127,28 @@ class CurvilinearGrid(BaseGrid):
     def __init__(self, grid_path: Path):
         self.grid_path = grid_path
 
-    def navigation(self, ds: xr.Dataset | xr.DataArray) -> np.ndarray:
-        """Read paired geographic coordinates from a reference, data or mask file."""
+    def extract_navigation(self, ds: xr.Dataset | xr.DataArray) -> np.ndarray:
+        """Extract the latitude and longitude of each curvilinear grid cell.
+
+        Navigation consists of two 2D coordinate fields in degrees. Return
+        float32 (latitude, longitude) pairs shaped (rows, columns, 2) in native
+        grid order, with longitudes wrapped to [-180, 180).
+        """
         lat, lon = (ds[key].transpose(*self.horizontal_dims).values.astype("float64")
                     for key in self.navigation_names)
         if not lat.size or not np.isfinite(lat).all() or not np.isfinite(lon).all() or (abs(lat) > 90).any():
             raise ValueError("Invalid navigation coordinates.")
         return np.stack((lat, (lon + 180) % 360 - 180), axis=-1).astype("float32")
 
-    def geometry(self) -> np.ndarray:
-        """Read the reference (rows, columns, 2) navigation array."""
-        with xr.open_dataset(self.grid_path) as ds:
-            return self.navigation(ds)
-
     def get_coords(self) -> Tensor:
         # Graph operations may mutate their coordinates. Keep the cached array intact.
         return torch.tensor(self.horizontal_reference["navigation"].reshape(-1, 2))
 
-    def get_horizontal_reference(self):
-        """Read the same paired coordinates used to build the native graph."""
-        return {"navigation": self.geometry()}
+    @cached_property
+    def horizontal_reference(self) -> dict[str, np.ndarray]:
+        """Read the reference navigation from the native grid file."""
+        with xr.open_dataset(self.grid_path) as ds:
+            return {"navigation": self.extract_navigation(ds)}
 
     @property
     def horizontal_shape(self) -> tuple[int, int]:
@@ -175,13 +157,9 @@ class CurvilinearGrid(BaseGrid):
     def validate_file_horizontal_grid(self, ds: xr.Dataset | xr.DataArray) -> None:
         """Compare physical navigation at every native index, even when x/y lack labels."""
         expected = self.horizontal_reference["navigation"]
-        actual = self.navigation(ds)
+        actual = self.extract_navigation(ds)
         if actual.shape != expected.shape or not np.allclose(actual, expected, atol=1e-4, rtol=0):
             raise ValueError("Navigation does not match the reference grid in native order.")
-
-    def extract_mask_field(self, ds: xr.Dataset, variable: str) -> xr.DataArray:
-        """Keep navigation attached even when stored as ordinary data variables."""
-        return ds.set_coords(self.navigation_names)[variable]
 
     def get_wet_mask_tensor(self, field: xr.DataArray) -> Tensor:
         field = field.transpose(*self.horizontal_dims)

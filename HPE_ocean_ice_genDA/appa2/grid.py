@@ -377,7 +377,7 @@ class OriginalGrid:
     def get_coords(
         self,
         polar_cap_filter: Optional[PolarCapFilter] = None,
-        wet_mask: Optional[DataArray] = None,
+        wet_mask_ds: Optional[DataArray] = None,
         *, return_full_grid: bool = False,
     ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, Tensor]:
         """Return retained coordinates, the native-order mask and optionally the full grid."""
@@ -387,8 +387,8 @@ class OriginalGrid:
             polar_cap_filter(coord) if polar_cap_filter is not None
             else torch.ones(len(coord), dtype=torch.bool)
         )
-        if wet_mask is not None:
-            mask = mask & self.grid.get_wet_mask_tensor(wet_mask)
+        if wet_mask_ds is not None:
+            mask = mask & self.grid.get_wet_mask_tensor(wet_mask_ds)
 
         if return_full_grid:
             return coord[mask], mask, coord
