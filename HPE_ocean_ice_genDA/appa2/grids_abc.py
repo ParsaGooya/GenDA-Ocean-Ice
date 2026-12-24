@@ -44,14 +44,18 @@ class BaseGrid(ABC):
         """Read the native row and column counts from an existing reference."""
 
     @abstractmethod
-    def validate_file_horizontal_grid(self, ds: xr.Dataset) -> None:
+    def validate_file_horizontal_grid(self, ds: xr.Dataset | xr.DataArray) -> None:
         """Reject a source whose horizontal coordinates differ in value, shape or node order."""
 
-    def surface_mask(
+    def extract_mask_field(self, ds: xr.Dataset, variable: str) -> xr.DataArray:
+        """Select the mask with its horizontal coordinates at all depths."""
+        return ds[variable]
+
+    def extract_surface_mask(
         self, ds: xr.Dataset, variable: str, depth_dim: str | None = None,
     ) -> xr.DataArray:
         """Load a 2D mask in native order, selecting the smallest depth if present."""
-        field = ds[variable]
+        field = self.extract_mask_field(ds, variable)
         if depth_dim is not None and depth_dim in field.dims:
             if depth_dim not in field.coords or not field.sizes[depth_dim]:
                 raise ValueError(f"Wet mask requires a populated {depth_dim!r} coordinate.")
@@ -61,16 +65,13 @@ class BaseGrid(ABC):
         return field.transpose(*self.horizontal_dims).load()
 
     @abstractmethod
-    def wet_mask(self, field: xr.DataArray, coords: Tensor) -> Tensor:
+    def get_wet_mask_tensor(self, field: xr.DataArray) -> Tensor:
         """Validate a graph mask and return flat Boolean flags in native order."""
 
+    @property
     @abstractmethod
-    def validate_mask(self, ds: xr.Dataset, field: xr.DataArray, coords: Tensor) -> None:
-        """Check that a loss mask already follows the model's native order."""
-
-    @abstractmethod
-    def layout(self, coords: Tensor) -> tuple[tuple[int, int], bool]:
-        """Return the full grid shape and whether columns wrap for diagnostics."""
+    def periodic_longitude(self) -> bool:
+        """Whether the first and last columns are adjacent across longitude."""
 
 
 class RectilinearGrid(BaseGrid):
@@ -95,7 +96,7 @@ class RectilinearGrid(BaseGrid):
         rows, cols = self.horizontal_dims
         return len(self.horizontal_reference[rows]), len(self.horizontal_reference[cols])
 
-    def validate_file_horizontal_grid(self, ds):
+    def validate_file_horizontal_grid(self, ds: xr.Dataset | xr.DataArray) -> None:
         """Check native axis values and order to 1e-4 degrees without sorting."""
         for dim in self.horizontal_dims:
             if dim not in ds.coords or ds[dim].dims != (dim,):
@@ -112,7 +113,7 @@ class RectilinearGrid(BaseGrid):
         lat = self.get_coords()[:, 0].double()
         return torch.deg2rad(lat).cos().clamp_min(0).masked_fill(lat.abs() == 90, 0).float()
 
-    def wet_mask(self, field, coords):
+    def get_wet_mask_tensor(self, field: xr.DataArray) -> Tensor:
         # Graph archives may use descending axes or longitudes in [0, 360).
         field = field.transpose(*self.horizontal_dims)
         lat, lon = (torch.tensor(field[d].values, dtype=torch.float64) for d in self.horizontal_dims)
@@ -121,26 +122,20 @@ class RectilinearGrid(BaseGrid):
         for axis in (lat, lon):
             if not axis.numel() or not axis.isfinite().all() or (axis.diff() <= 0).any():
                 raise ValueError("Wet-mask coordinates must be finite, nonempty and unique.")
-        pairs = torch.cartesian_prod(lat, lon).to(coords)
-        if pairs.shape != coords.shape or not torch.allclose(pairs, coords, atol=1e-4, rtol=0):
-            raise ValueError("Wet-mask coordinates do not match the full native grid.")
-        return torch.tensor(field.values == 1)[rows][:, cols].flatten()
+        lat_dim, lon_dim = self.horizontal_dims
+        field = field.isel({lat_dim: rows.numpy(), lon_dim: cols.numpy()})
+        field = field.assign_coords({lat_dim: lat.numpy(), lon_dim: lon.numpy()})
+        self.validate_file_horizontal_grid(field)
+        return torch.tensor(field.values == 1).flatten()
 
-    def validate_mask(self, ds, field, coords):
-        if any(d not in field.indexes for d in self.horizontal_dims):
-            raise ValueError("Wet mask must have latitude and longitude coordinates.")
-        axes = [torch.as_tensor(field[d].values).to(coords) for d in self.horizontal_dims]
-        if not torch.equal(torch.cartesian_prod(*axes), coords):
-            raise ValueError("Wet mask latitude and longitude coordinates must match the model grid in order.")
-
-    def layout(self, coords):
-        lon = coords[coords[:, 0] == coords[0, 0], 1].double()
-        width = lon.numel()
-        periodic = False
-        if width >= 3:
-            spacing = (lon[-1] - lon[0]).abs().item() / (width - 1)
-            periodic = abs(spacing * width - 360) < 1e-3
-        return (len(coords) // width, width), periodic
+    @property
+    def periodic_longitude(self) -> bool:
+        lon = self.horizontal_reference[self.horizontal_dims[1]]
+        width = len(lon)
+        if width < 3:
+            return False
+        spacing = abs(float(lon[-1]) - float(lon[0])) / (width - 1)
+        return abs(spacing * width - 360) < 1e-3
 
 
 class CurvilinearGrid(BaseGrid):
@@ -177,35 +172,22 @@ class CurvilinearGrid(BaseGrid):
     def horizontal_shape(self) -> tuple[int, int]:
         return self.horizontal_reference["navigation"].shape[:2]
 
-    def validate_file_horizontal_grid(self, ds):
+    def validate_file_horizontal_grid(self, ds: xr.Dataset | xr.DataArray) -> None:
         """Compare physical navigation at every native index, even when x/y lack labels."""
-        self.check_grid(ds, self.horizontal_reference["navigation"])
-
-    def check_grid(self, ds, expected: np.ndarray) -> None:
+        expected = self.horizontal_reference["navigation"]
         actual = self.navigation(ds)
         if actual.shape != expected.shape or not np.allclose(actual, expected, atol=1e-4, rtol=0):
             raise ValueError("Navigation does not match the reference grid in native order.")
 
-    def surface_mask(
-        self, ds: xr.Dataset, variable: str, depth_dim: str | None = None,
-    ) -> xr.DataArray:
-        """Retain paired navigation even when stored as ordinary data variables."""
-        return super().surface_mask(ds.set_coords(self.navigation_names), variable, depth_dim)
+    def extract_mask_field(self, ds: xr.Dataset, variable: str) -> xr.DataArray:
+        """Keep navigation attached even when stored as ordinary data variables."""
+        return ds.set_coords(self.navigation_names)[variable]
 
-    def validate_mask(self, ds, field, coords):
-        shape = tuple(field.sizes[d] for d in self.horizontal_dims)
-        if shape[0] * shape[1] != len(coords):
-            raise ValueError("Wet-mask size does not match the full native grid.")
-        self.check_grid(ds, coords.cpu().numpy().reshape(*shape, 2))
-
-    def wet_mask(self, field, coords):
+    def get_wet_mask_tensor(self, field: xr.DataArray) -> Tensor:
         field = field.transpose(*self.horizontal_dims)
-        self.validate_mask(field, field, coords)
+        self.validate_file_horizontal_grid(field)
         return torch.tensor(field.values == 1).flatten()
 
-    def layout(self, coords):
-        with xr.open_dataset(self.grid_path) as ds:
-            rows, cols = (ds.sizes[d] for d in self.horizontal_dims)
-        if rows * cols != len(coords):
-            raise ValueError("Expected full native grid coordinates.")
-        return (rows, cols), False
+    @property
+    def periodic_longitude(self) -> bool:
+        return False

@@ -72,7 +72,7 @@ def load_graph_wet_mask(
     if grid_name not in get_args(SUPPORTED_GRIDS):
         raise ValueError(f"Unsupported wet-mask grid {grid_name!r}.")
     with xr.open_dataset(path) as dataset:
-        return get_native_grid(grid_name).surface_mask(dataset, variable, depth_dim)
+        return get_native_grid(grid_name).extract_surface_mask(dataset, variable, depth_dim)
 
 
 def archive_auto_encoder(source: Path, destination: Path, checkpoint: str) -> None:

@@ -224,7 +224,7 @@ def train(
     snapshot_gradient_calculator = None
     if snapshot_grad_variables:
         if rank == 0:
-            snapshot_gradient_calculator = HorizontalGradientMagnitude(data_configs.grid, native_grid.get_coords())
+            snapshot_gradient_calculator = HorizontalGradientMagnitude(native_grid)
 
     has_forcing = cfg.grids.get("forcing", None) is not None
     FORCING_VARIABLES = ATM_FORCING_VARIABLES if has_forcing else []

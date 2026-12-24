@@ -9,7 +9,7 @@ from torch import Tensor
 from typing import Iterable, List, Optional, Sequence, Union
 
 from appa2.date import format_blanket_date
-from appa2.grid import get_native_grid
+from appa2.grids_abc import BaseGrid
 
 
 def plot_spheres_grid(
@@ -210,15 +210,11 @@ def plot_image_grid(
 
 
 class HorizontalGradientMagnitude:
-    """Compute snapshot gradient magnitudes in field units per grid cell.
+    """Compute snapshot gradient magnitudes in field units per native grid cell."""
 
-    Coordinates are flattened (latitude, longitude) pairs in native row-major
-    order, as returned by OriginalGrid.get_coords without a polar cap filter.
-    """
-
-    def __init__(self, grid: str, coords: Tensor):
-        self.grid = grid
-        self.shape, self.periodic_longitude = get_native_grid(grid).layout(coords)
+    def __init__(self, grid: BaseGrid) -> None:
+        self.shape = grid.horizontal_shape
+        self.periodic_longitude = grid.periodic_longitude
 
     def __call__(self, panels: Tensor) -> Tensor:
         """Return per-cell gradients on shared valid stencils in native row/column order."""

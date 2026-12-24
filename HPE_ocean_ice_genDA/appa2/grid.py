@@ -388,7 +388,7 @@ class OriginalGrid:
             else torch.ones(len(coord), dtype=torch.bool)
         )
         if wet_mask is not None:
-            mask = mask & self.grid.wet_mask(wet_mask, coord)
+            mask = mask & self.grid.get_wet_mask_tensor(wet_mask)
 
         if return_full_grid:
             return coord[mask], mask, coord
